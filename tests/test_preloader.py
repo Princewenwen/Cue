@@ -285,3 +285,198 @@ def test_end_to_end_libtorrent_sequential_watch_while_downloading_pipeline(tmp_p
     finally:
         mgr.stop()
         seeder.remove_torrent(seed_h)
+
+
+
+def test_interstellar_real_world_candidates_exclude_documentary_and_raw_diy_both_backend_and_js():
+    from pathlib import Path as _P
+    import json as _json
+    from cinebridge.preloader import rank_streamable_candidates
+
+    real_cands = [
+        {
+            "id": "r_diy",
+            "title": "0227 星际穿越 4k Interstellar",
+            "year": 2014,
+            "resolution": 2160,
+            "name": "0227.星际穿越.4k.Interstellar.2014.ULTRAHD.Blu-ray.2160p.HEVC.DTS-HD.MA.5.1[原盘DIY国语音轨 特效四字幕][4ksj.com]",
+        },
+        {
+            "id": "r_doc20",
+            "title": "《星际穿越》中的科学[全20集][国语配音+中文字幕",
+            "year": 2023,
+            "resolution": 2160,
+            "name": "《星际穿越》中的科学[全20集][国语配音+中文字幕].2023.2160p.IQ.WEB-DL.H265.DDP2.0-LelveTV 28.25GB",
+        },
+        {
+            "id": "r_doc15",
+            "title": "《星际穿越》中的科学+探索频道星际穿越的科学 The Science Of Interstellar",
+            "year": 2015,
+            "resolution": 1080,
+            "name": "《星际穿越》中的科学+探索频道星际穿越的科学 The.Science.Of.Interstellar.2015.1080p.BluRay.x264-HANDJOB 4.02GB",
+        },
+        {
+            "id": "r_2xbd",
+            "title": "星际穿越 2xBD[台版]Interstellar",
+            "year": 2014,
+            "resolution": 1080,
+            "name": "星际穿越 2xBD[台版]Interstellar.2014.2-DISC.BluRay.1080p.AVC.DTS 68GB-31484",
+        },
+        {
+            "id": "r_terminal",
+            "title": "星际穿越+星际启示录 Interstellar",
+            "year": 2014,
+            "resolution": 2160,
+            "name": "星际穿越+星际启示录 Interstellar.2014.2160p.BluRay.x265.10bit.HDR.DTS-HD.MA.5.1-TERMiNAL 33.48GB-83590",
+        },
+        {
+            "id": "r_nosivid",
+            "title": "星际穿越+星际启示录 Interstellar",
+            "year": 2014,
+            "resolution": 2160,
+            "name": "星际穿越+星际启示录 Interstellar.2014.2160p.WEB-DL.DTS-HD.MA.5.1.DV.MKV.x265-NOSiViD 33.58GB-20861",
+        },
+    ]
+
+    # 1) Backend ranking strictly keeps ONLY the two genuine 2014 4K feature releases
+    ranked = rank_streamable_candidates("星际穿越", 2014, real_cands, is_tv=False, limit=5)
+    assert [c["id"] for c in ranked] == ["r_nosivid", "r_terminal"] or [c["id"] for c in ranked] == [
+        "r_terminal",
+        "r_nosivid",
+    ]
+
+    # 2) Frontend JS sortSearchItems + pickTopStreamableCandidates also picks ONLY the genuine 2014 4K feature releases
+    js_src = (_P(__file__).resolve().parents[1] / "cinebridge" / "static" / "app.js").read_text(encoding="utf-8")
+    s1 = js_src.index("const LEADING_TECH_OR_YEAR_RE =")
+    e1 = js_src.index("function extractMagnetHash(")
+    s2 = js_src.index("function pickTopStreamableCandidates(")
+    e2 = js_src.index("function render4kHeroSectionHtml(")
+    probe = f"""
+    const state = {{ query: "星际穿越" }};
+    function activeDeckKey() {{ return "featured"; }}
+    {js_src[s1:e1]}
+    {js_src[s2:e2]}
+    const cands = {_json.dumps(real_cands)};
+    const sorted = sortSearchItems(cands, "星际穿越");
+    const picked = pickTopStreamableCandidates(sorted, 5);
+    console.log(JSON.stringify(picked.map(x => x.id)));
+    """
+    out = subprocess.check_output(["node", "-e", probe], text=True).strip()
+    picked_ids = _json.loads(out)
+    assert set(picked_ids) == {"r_terminal", "r_nosivid"}
+    assert "r_doc20" not in picked_ids and "r_diy" not in picked_ids
+
+
+def test_multi_torrent_swarm_race_discards_dead_magnet_and_preempts_old_queue(tmp_path):
+    seed_dir = tmp_path / "seed_race"
+    seed_dir.mkdir()
+    src_mkv = seed_dir / "Feature.2014.2160p.mkv"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=1280x720:d=4:r=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo",
+            "-shortest",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "24",
+            "-c:a",
+            "aac",
+            str(src_mkv),
+        ],
+        check=True,
+        timeout=30,
+    )
+
+    fs = lt.file_storage()
+    lt.add_files(fs, str(src_mkv))
+    ct = lt.create_torrent(fs, 16384)
+    lt.set_piece_hashes(ct, str(seed_dir))
+    ti = lt.torrent_info(ct.generate())
+
+    seeder = lt.session(
+        {
+            "listen_interfaces": "127.0.0.1:0",
+            "enable_dht": False,
+            "enable_lsd": False,
+            "enable_upnp": False,
+            "enable_natpmp": False,
+        }
+    )
+    seed_port = seeder.listen_port()
+    seed_atp = lt.add_torrent_params()
+    seed_atp.ti = ti
+    seed_atp.save_path = str(seed_dir)
+    seed_h = seeder.add_torrent(seed_atp)
+
+    dead_mag_old = "magnet:?xt=urn:btih:3333333333333333333333333333333333333333"
+    dead_mag = "magnet:?xt=urn:btih:1111111111111111111111111111111111111111"
+    live_mag = f"{lt.make_magnet_uri(ti)}&x.pe=127.0.0.1:{seed_port}"
+
+    app = create_preloader_app(
+        tmp_path / "race_data",
+        api_token="tok-race",
+        media_secret="sec-race",
+        start_daemons=True,
+        enable_dht=False,
+        listen_interfaces="127.0.0.1:0",
+    )
+    store: PreloadStore = app.state.store
+    mgr: PreloadManager = app.state.manager
+    hdrs = {"X-Preload-Token": "tok-race"}
+    try:
+        with TestClient(app) as client:
+            # Queue an old background task first, then verify a new watch request immediately preempts it!
+            r_old = client.post(
+                "/api/preload/favorite",
+                json={"title": "沙丘2", "magnet": dead_mag_old, "preempt": False},
+                headers=hdrs,
+            )
+            old_id = r_old.json()["item"]["id"]
+            assert old_id
+
+            r_new = client.post(
+                "/api/preload/favorite",
+                json={
+                    "title": "星际穿越",
+                    "year": 2014,
+                    "preempt": True,
+                    "candidates": [
+                        {"magnet": dead_mag, "release_name": "Dead.Torrent.2160p", "resolution": 2160},
+                        {"magnet": live_mag, "release_name": "Live.Feature.2160p", "resolution": 2160},
+                    ],
+                },
+                headers=hdrs,
+            )
+            new_id = r_new.json()["item"]["id"]
+            assert new_id != old_id
+            assert store.get_item(old_id)["status"] == "paused_idle"
+
+            deadline = time.time() + 30.0
+            won = None
+            while time.time() < deadline:
+                cur = store.get_item(new_id)
+                if cur and cur["status"] == "ready":
+                    won = cur
+                    break
+                time.sleep(0.4)
+
+            assert won is not None, f"Race did not finish: {store.get_item(new_id)}"
+            assert won["release_name"] == "Live.Feature.2160p"
+            assert won["playable"] is True
+    finally:
+        mgr.stop()
+        seeder.remove_torrent(seed_h)

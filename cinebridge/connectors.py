@@ -857,7 +857,10 @@ _EDITION_SUFFIX_RE = re.compile(
     r"(?:导演剪辑版|加长版|未删减版|大师修复版|4K修复版|修复版|重制版|纪念版|终极版|剧场版)?$"
 )
 _RAW_DISC_RE = re.compile(
-    r"(?i)(?:(?<![A-Za-z0-9])(?:BDMV|ISO|BDISO|DVDISO|DISC\s*\d+)(?![A-Za-z0-9])|蓝光原盘|蓝光\s*ISO|\.iso(?![A-Za-z0-9]))"
+    r"(?i)(?:(?<![A-Za-z0-9])(?:BDMV|ISO|BDISO|DVDISO|DISC\s*\d+|\d+\s*x\s*BD|\d+[-\s]*DISC)(?![A-Za-z0-9])|蓝光原盘|蓝光\s*ISO|\[原盘|【原盘|原盘\s*(?:DIY|BDMV|ISO|国语|双语|特效)|\.iso(?![A-Za-z0-9]))"
+)
+_DERIVATIVE_DOC_RE = re.compile(
+    r"(?i)(?:中的科学|的科学|\bthe[\s._]+science[\s._]+of\b|幕后(?:花絮|特辑|纪实|纪录)|制作特辑|\bmaking[\s._]+of\b|\bbehind[\s._]+the[\s._]+scenes\b|\bfeaturette\b)"
 )
 _SINGLE_EP_RE = re.compile(
     r"(?i)(?:(?:(?<![A-Za-z0-9])|(?<=[\u4e00-\u9fff]))(?:S\d{1,2}E\d{1,3}(?:\s*[-~]\s*E?\d{1,3})?|EP?\s*\d{1,3})(?![A-Za-z0-9])|第\s*\d{1,4}\s*[集话期])"
@@ -869,6 +872,14 @@ _FULL_PACK_RE = re.compile(
 
 def _is_raw_disc(name: str) -> bool:
     return bool(_RAW_DISC_RE.search(name or ""))
+
+
+def _is_derivative_extra(cand_text: str, query_text: str = "") -> bool:
+    if not cand_text:
+        return False
+    if query_text and _DERIVATIVE_DOC_RE.search(query_text):
+        return False
+    return bool(_DERIVATIVE_DOC_RE.search(cand_text))
 
 
 def _is_single_episode(name: str) -> bool:
@@ -988,7 +999,7 @@ def _candidate_title_variants(raw_text: str, target_norm: str) -> list[str]:
 
     s = re.sub(r"-\d{4,6}$", "", s)
     variants: list[str] = []
-    for part in s.split("/"):
+    for part in re.split(r"[/+＋｜|]", s):
         seg = re.sub(r"[._]+", " ", part)
         seg = re.sub(r"\s+", " ", seg).strip(" ._-()[]【】")
         if not seg:
@@ -1015,6 +1026,8 @@ def _candidate_matches(title: str, year: int | None, r: dict) -> bool:
         return False
 
     full_cand_text = f"{r.get('title', '')} {r.get('name', '')}"
+    if _is_derivative_extra(full_cand_text, title):
+        return False
     t_seasons = _extract_seasons(title)
     c_seasons = _extract_seasons(full_cand_text)
 

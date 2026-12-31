@@ -423,6 +423,7 @@ class P115FolderBody(Model):
 class PreloadFavoriteProxyBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
     resource_id: str = ""
+    resource_ids: list[str] = Field(default_factory=list)
     title: str = ""
     is_tv: bool = False
     year: int | None = None
@@ -434,6 +435,9 @@ class PreloadFavoriteProxyBody(BaseModel):
     total_bytes: int = 0
     favorite: bool = True
     force_quota: bool = False
+    full_preload: bool = False
+    preempt: bool = True
+    switch_release: bool = False
 
 
 CURATED_POSTER_COVERS: dict[str, str] = {
@@ -1893,23 +1897,94 @@ def create_app(
     @app.post("/api/cue/preload/favorite")
     def api_cue_preload_favorite(body: PreloadFavoriteProxyBody):
         _guard_demo()
+        from concurrent.futures import ThreadPoolExecutor
+        from .preloader import rank_streamable_candidates
+
         payload = body.model_dump()
-        rid = (body.resource_id or "").strip()
-        if rid:
+        rid_list: list[str] = []
+        if body.resource_id.strip():
+            rid_list.append(body.resource_id.strip())
+        for r in body.resource_ids:
+            rs = (r or "").strip()
+            if rs and rs not in rid_list:
+                rid_list.append(rs)
+
+        cand_objs: list[dict] = []
+        for rid in rid_list[:6]:
             res_item = store.resource(rid)
-            if not res_item:
-                raise ValueError("片源记录已过期，请重新搜索后再点预载")
-            mag = res_item.get("magnet") or engine.resolve(rid)
-            payload["magnet"] = mag
-            payload["title"] = (body.title or res_item.get("title") or "").strip()
-            payload["release_name"] = res_item.get("name") or payload["title"]
-            payload["resolution"] = int(res_item.get("resolution") or 2160)
-            payload["total_bytes"] = int(res_item.get("size") or 0)
-            if body.year is None and res_item.get("year"):
-                payload["year"] = res_item["year"]
+            if res_item:
+                cand_objs.append(res_item)
+
+        # If user clicked a specific single release ("边下边看此版", switch_release=True), use ONLY that release;
+        # otherwise gather top 5 genuine streamable candidates for concurrent swarm racing!
+        search_title = (body.title or (cand_objs[0].get("title") if cand_objs else "") or "").strip()
+        if not body.switch_release and search_title and len(cand_objs) < 4 and not body.magnet.strip():
+            try:
+                sr = engine.search(search_title)
+                ranked = rank_streamable_candidates(
+                    search_title,
+                    body.year,
+                    sr.get("items") or [],
+                    is_tv=body.is_tv,
+                    limit=5,
+                )
+                existing_ids = {c.get("id") for c in cand_objs if c.get("id")}
+                for rc in ranked:
+                    if rc.get("id") not in existing_ids:
+                        cand_objs.append(rc)
+                    if len(cand_objs) >= 5:
+                        break
+            except Exception:
+                pass
+
+        if rid_list and not cand_objs and not body.magnet.strip():
+            raise ValueError("片源记录已过期，请重新搜索后再试")
+
+        def _resolve_one(res_item: dict) -> dict | None:
+            try:
+                mag = res_item.get("magnet") or engine.resolve(res_item["id"])
+                return {
+                    "magnet": mag,
+                    "release_name": res_item.get("name") or search_title,
+                    "resolution": int(res_item.get("resolution") or 2160),
+                    "total_bytes": int(res_item.get("size") or 0),
+                    "year": res_item.get("year"),
+                    "title": res_item.get("title") or search_title,
+                }
+            except Exception:
+                return None
+
+        resolved_cands: list[dict] = []
+        if cand_objs:
+            with ThreadPoolExecutor(max_workers=min(5, len(cand_objs))) as pool:
+                for rc in pool.map(_resolve_one, cand_objs[:5]):
+                    if rc and rc.get("magnet"):
+                        resolved_cands.append(rc)
+
+        if resolved_cands:
+            top = resolved_cands[0]
+            payload["magnet"] = top["magnet"]
+            payload["title"] = (body.title or top["title"] or "").strip()
+            payload["release_name"] = top["release_name"]
+            payload["resolution"] = top["resolution"]
+            payload["total_bytes"] = top["total_bytes"]
+            if body.year is None and top.get("year"):
+                payload["year"] = top["year"]
+            payload["candidates"] = [
+                {
+                    "magnet": x["magnet"],
+                    "release_name": x["release_name"],
+                    "resolution": x["resolution"],
+                    "total_bytes": x["total_bytes"],
+                }
+                for x in resolved_cands
+            ]
+
         payload.pop("resource_id", None)
+        payload.pop("resource_ids", None)
         if not payload.get("title"):
             raise ValueError("请提供影片或剧集名称")
+        # Extend timeout slightly when racing initialization happens synchronously
         return _call_preloader("POST", "/api/preload/favorite", payload)
 
     @app.post("/api/cue/preload/settings")

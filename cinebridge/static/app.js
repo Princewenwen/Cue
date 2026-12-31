@@ -397,6 +397,7 @@
     vodSearching: false,
     vodItems: [],
     vodSelectedSrcByGroup: new Map(),
+    vodSelectedEpByGroup: new Map(),
     vodExpandedGroup: "",
     vodEpisodesCache: new Map(),
     vodEpisodesLoading: new Set(),
@@ -957,7 +958,23 @@
   }
 
   function isRawDiscName(name) {
-    return /(?:\b(?:bdmv|iso|bdiso|dvdiso|disc\s*\d+)\b|蓝光\s*iso|蓝光原盘|原盘\s*(?:bdmv|diy|iso)|\[原盘|【原盘|\.iso\b)/i.test(
+    return /(?:\b(?:bdmv|iso|bdiso|dvdiso|disc\s*\d+|\d+\s*x\s*bd|\d+[-\s]*disc)\b|蓝光\s*iso|蓝光原盘|原盘\s*(?:bdmv|diy|iso|国语|双语|特效)|\[原盘|【原盘|\.iso\b)/i.test(
+      String(name || "")
+    );
+  }
+
+  const DERIVATIVE_DOC_RE =
+    /(?:中的科学|的科学|\bthe[\s._]+science[\s._]+of\b|幕后(?:花絮|特辑|纪实|纪录)|制作特辑|\bmaking[\s._]+of\b|\bbehind[\s._]+the[\s._]+scenes\b|\bfeaturette\b)/i;
+
+  function isDerivativeDocName(name, query = "") {
+    const s = String(name || "");
+    if (!s) return false;
+    if (query && DERIVATIVE_DOC_RE.test(String(query))) return false;
+    return DERIVATIVE_DOC_RE.test(s);
+  }
+
+  function isMultiEpisodePackName(name) {
+    return /(?:全\s*[一二两三四五六七八九十\d]{1,4}\s*[集话期季]|(?<![A-Za-z0-9])S\d{1,2}\s*[-~]\s*S?\d{1,2}(?![A-Za-z0-9]))/i.test(
       String(name || "")
     );
   }
@@ -965,8 +982,11 @@
   function extractFeatureTags(name) {
     const s = String(name || "");
     const tags = [];
+    if (isDerivativeDocName(s, state.query)) {
+      tags.push({ text: "衍生纪录片/花絮", cls: "warn" });
+    }
     if (isRawDiscName(s)) {
-      tags.push({ text: "原盘镜像(需专业播放器)", cls: "warn" });
+      tags.push({ text: "原盘目录(不可直接流播)", cls: "warn" });
     } else if (/\bremux\b/i.test(s)) {
       tags.push({ text: "REMUX 无损", cls: "" });
     }
@@ -1014,19 +1034,37 @@
     s = s.split(/\b(?:2160p|1080p|720p|UHD|ULTRAHD|Blu-?Ray|WEB-?DL|REMUX|HEVC|x264|x265)\b/i)[0];
     s = s.replace(/[\s._]+(?:19|20)\d{2}[\s._]*$/, "");
     s = s.replace(/[._]+/g, " ").replace(/\s+/g, " ").trim();
-    const out = [normalizeForMatch(s)];
-    if (/[\u4e00-\u9fff]/.test(s)) {
-      const m = s.match(/^(.*?[\u4e00-\u9fff\d季部篇）)】])\s+[A-Za-z]{2,}\b/);
-      if (m) {
-        out.push(normalizeForMatch(m[1]));
+    const out = [];
+    for (const rawPart of s.split(/[/+＋｜|]/)) {
+      const part = rawPart.trim();
+      if (!part) continue;
+      const nAll = normalizeForMatch(part);
+      if (nAll) out.push(nAll);
+      if (/[\u4e00-\u9fff]/.test(part)) {
+        const m = part.match(/^(.*?[\u4e00-\u9fff\d季部篇）)】])\s+[A-Za-z]{2,}\b/);
+        if (m) {
+          const nZh = normalizeForMatch(m[1]);
+          if (nZh) out.push(nZh);
+          const enRest = part.slice(m[1].length).trim();
+          const nEn = normalizeForMatch(enRest);
+          if (nEn) out.push(nEn);
+        }
       }
     }
-    return out.filter(Boolean);
+    return Array.from(new Set(out));
   }
 
   function computeRelevanceScore(item, query) {
     const qNorm = normalizeForMatch(query);
     if (!qNorm) return 0;
+    const rawFull = `${item?.title || ""} ${item?.name || ""}`;
+    if (isDerivativeDocName(rawFull, query)) {
+      return 6;
+    }
+    const queryLooksTv = activeDeckKey() === "tv" || /第.+季|S\d{1,2}|全\d+集/i.test(String(query || ""));
+    if (!queryLooksTv && isMultiEpisodePackName(rawFull)) {
+      return 12;
+    }
     const qTokens = String(query || "")
       .normalize("NFKC")
       .toLowerCase()
@@ -1501,7 +1539,7 @@
     for (const it of state.preloadData?.items || []) {
       if (it.status === "rotated") continue;
       const tn = normalizeForMatch(cleanMovieTitle(it.title));
-      if (tn && (tn === qn || tn.includes(qn) || qn.includes(tn))) {
+      if (tn && tn === qn) {
         return it;
       }
     }
@@ -1514,12 +1552,16 @@
     if (plItem.status === "ready") {
       return { statusTone: "ok", metaText: `${fallbackYear || plItem.year || ""} · 4K 已就绪秒播`.replace(/^ · /, "") };
     }
-    if (plItem.status === "streaming" || plItem.playable) {
+    if (plItem.playable) {
       const mins = Math.max(1, Math.round((plItem.buffered_secs || 0) / 60));
+      const modeTag = plItem.standby || plItem.status === "paused_idle" ? "首段就绪待播" : "正在边下边看";
       return {
         statusTone: "ok",
-        metaText: `可边下边看 · 已缓冲 ${mins} 分钟 (${pct}%)`,
+        metaText: `${modeTag} · 已缓冲 ${mins} 分钟`,
       };
+    }
+    if (plItem.status === "racing") {
+      return { statusTone: "blue", metaText: "正在并发测速择优 4K 种子…" };
     }
     if (["resolving", "queued", "downloading", "remuxing"].includes(plItem.status)) {
       return {
@@ -1825,20 +1867,26 @@
       if (unifiedHost && isHome) {
         preloadPill.hidden = false;
         const plItems = (state.preloadData?.items || []).filter((it) => it.status !== "rotated");
-        const activePl = plItems.find((it) =>
-          ["resolving", "queued", "downloading", "streaming", "remuxing"].includes(it.status)
+        const activePl = plItems.find(
+          (it) =>
+            ["resolving", "queued", "racing", "downloading", "remuxing"].includes(it.status) ||
+            (it.status === "streaming" && !it.standby)
         );
         const playableCount = plItems.filter((it) => it.playable || it.status === "ready").length;
         if (activePl) {
           const pct = Math.round(activePl.progress || 0);
           const spd = activePl.speed_bps > 0 ? ` · ${formatBytes(activePl.speed_bps)}/s` : "";
           preloadDot.className = activePl.playable ? "status-dot ok" : "status-dot blue";
-          preloadPillLabel.textContent = activePl.playable
-            ? `边下边看 · ${cleanMovieTitle(activePl.title)} ${pct}%`
-            : `超前缓冲 · ${cleanMovieTitle(activePl.title)} ${pct}%${spd}`;
+          if (activePl.status === "racing") {
+            preloadPillLabel.textContent = `赛马测速中 · ${cleanMovieTitle(activePl.title)}${spd}`;
+          } else {
+            preloadPillLabel.textContent = activePl.playable
+              ? `边下边看 · ${cleanMovieTitle(activePl.title)} ${pct}%${spd}`
+              : `超前缓冲 · ${cleanMovieTitle(activePl.title)} ${pct}%${spd}`;
+          }
         } else if (playableCount > 0) {
           preloadDot.className = "status-dot ok";
-          preloadPillLabel.textContent = `4K 秒播 ${playableCount} 部`;
+          preloadPillLabel.textContent = `4K 就绪 ${playableCount} 部`;
         } else {
           preloadDot.className = "status-dot";
           preloadPillLabel.textContent = "4K 边下边看";
@@ -2311,7 +2359,12 @@
 
       const whisperEl = $("#stage-whisper");
       if (whisperEl) {
-        const prefix = state.data?.preload_enabled ? "点击中心海报 · 在线秒播 / 4K 边下边看" : "点击中心海报搜 4K 片源";
+        const prefix =
+          activeDeckKey() === "preload"
+            ? "点击中心海报 · 立即播放或管理 4K 缓存"
+            : state.data?.preload_enabled
+              ? "点击中心海报 · 在线秒播 / 4K 边下边看"
+              : "点击中心海报搜 4K 片源";
         whisperEl.textContent = `${prefix}  ·  ${nearestIdx + 1} / ${len}`;
       }
       if (keyOrIdxChanged) {
@@ -2497,7 +2550,7 @@
       st && usage
         ? `当前宽带保护限额：每日 ${(usage.today_bytes / 1024 ** 3).toFixed(1)} / ${Math.round(st.daily_limit_gb)} GB · 每周 ${(usage.week_bytes / 1024 ** 3).toFixed(1)} / ${Math.round(st.weekly_limit_gb)} GB`
         : "宽带保护限额：每日 100 GB · 每周 500 GB";
-    const picks = ["沙丘 2", "奥本海默", "星际穿越", "庆余年 第二季", "三体"];
+    const picks = ["星际穿越", "沙丘 2", "奥本海默", "庆余年 第二季", "三体"];
     const chips = picks
       .map(
         (t) =>
@@ -2506,12 +2559,12 @@
       .join("");
     return `
       <div class="mine-empty-stage">
-        <h2 class="mine-empty-title">暂无正在预载或边下边看的 4K 影片</h2>
-        <p class="mine-empty-desc">搜任意影片点「⚡ 开启 4K 边下边看」，十余秒完成首段超前缓冲后即可在客厅电视或网页直接开播。${esc(quotaText)}</p>
+        <h2 class="mine-empty-title">当前没有任何后台任务占用下载队列</h2>
+        <p class="mine-empty-desc">不会在后台偷偷自动下载。点任意影片确认「⚡ 准备 4K 边下边看」才会并发测速择优种子，且缓冲完约 1 分钟首段即自动零网速待机，真正点进播放才继续超前加载。<br/>${esc(quotaText)}</p>
         <div class="curated-chips">${chips}</div>
         <div class="mine-empty-actions">
-          <button type="button" class="primary btn-sm" data-action="preload-rotate">↻ 自动挑一批精选 4K</button>
-          <button type="button" class="ghost btn-sm" data-action="open-preload">查看限额与队列</button>
+          <button type="button" class="ghost btn-sm" data-action="open-preload">查看限额与队列管理</button>
+          <button type="button" class="ghost btn-sm" data-action="switch-deck" data-deck="featured">返回电影舞台</button>
         </div>
       </div>
     `;
@@ -2533,7 +2586,12 @@
     const isEmptyMine = deckKey === "mine" && items.length === 0;
     const isEmptyPreload = deckKey === "preload" && items.length === 0;
     const isEmptyStage = isEmptyMine || isEmptyPreload;
-    const whisperLabel = d.preload_enabled ? "点击中心海报 · 在线秒播 / 4K 边下边看" : "点击中心海报搜 4K 片源";
+    const whisperLabel =
+      deckKey === "preload"
+        ? "点击中心海报 · 立即播放或管理 4K 缓存"
+        : d.preload_enabled
+          ? "点击中心海报 · 在线秒播 / 4K 边下边看"
+          : "点击中心海报搜 4K 片源";
 
     contentEl.innerHTML = `
       <div class="home-canvas">
@@ -2751,6 +2809,10 @@
     const idx = items.length >= 8 ? wrapIndex(rounded, items.length) : clamp(rounded, 0, items.length - 1);
     const item = items[idx];
     if (!item) return;
+    if (activeDeckKey() === "preload" && item.preloadId) {
+      openPreloadDrawer();
+      return;
+    }
     const q = item.searchQuery || cleanMovieTitle(item.title);
     state.returnToSheet = null;
     if (searchInput) {
@@ -3079,20 +3141,28 @@
     return groups.slice(0, 18);
   }
 
-  function pickBest4kStreamCandidate(deduped) {
+  function pickTopStreamableCandidates(deduped, maxCount = 5) {
+    const queryLooksTv = activeDeckKey() === "tv" || /第.+季|S\d{1,2}|全\d+集/i.test(String(state.query || ""));
+    const eligible = [];
     for (const it of deduped) {
-      if (isRawDiscName(it.name)) continue;
+      const fullName = `${it.title || ""} ${it.name || ""}`;
+      if (isRawDiscName(fullName)) continue;
+      if (isDerivativeDocName(fullName, state.query)) continue;
+      if (!queryLooksTv && isMultiEpisodePackName(fullName)) continue;
       const sz = parseSizeBytes(it);
-      if (sz > 85 * 1024 ** 3) continue;
-      if (effectiveResolution(it) >= 2160) return it;
+      if (sz > 88 * 1024 ** 3) continue;
+      eligible.push(it);
     }
-    return deduped.find((it) => !isRawDiscName(it.name)) || null;
+    const fourK = eligible.filter((it) => effectiveResolution(it) >= 2160);
+    const hd = eligible.filter((it) => effectiveResolution(it) < 2160);
+    return [...fourK, ...hd].slice(0, maxCount);
   }
 
   function render4kHeroSectionHtml(deduped) {
     if (!state.data?.preload_enabled) return "";
     const plItem = findPreloadItemByTitle(state.query);
-    const bestCand = pickBest4kStreamCandidate(deduped);
+    const topCands = pickTopStreamableCandidates(deduped, 5);
+    const bestCand = topCands[0] || null;
     const usage = state.preloadData?.usage;
     const settings = state.preloadData?.settings;
     const quotaNote =
@@ -3103,6 +3173,7 @@
     if (plItem) {
       const pct = Math.max(0, Math.min(100, Number(plItem.progress || 0)));
       const playable = Boolean(plItem.playable || plItem.status === "ready");
+      const isStandby = Boolean(plItem.standby || plItem.status === "paused_idle");
       const eps = plItem.episodes && plItem.episodes.length ? plItem.episodes : [{ index: 0, name: "4K 正片" }];
       const selEp = Math.min(
         eps.length - 1,
@@ -3113,27 +3184,30 @@
       const peersTxt = plItem.peers > 0 ? ` · ${plItem.peers} 节点` : "";
 
       let statusBadge = "";
-      let descLine = "";
+      let descLine = esc(plItem.release_name || plItem.title);
       if (plItem.status === "ready") {
-        statusBadge = `<span class="badge ok">4K 已 100% 就绪 · 局域网零等待秒播</span>`;
-        descLine = esc(plItem.release_name || plItem.title);
+        statusBadge = `<span class="badge ok">4K 全片已 100% 就绪 · 局域网零等待秒播</span>`;
+      } else if (playable && isStandby) {
+        const mins = Math.max(1, Math.round((plItem.buffered_secs || 0) / 60));
+        statusBadge = `<span class="badge ok num">首段已就绪 (${mins} 分钟) · 当前待机零网速，点播放自动继续超前加载</span>`;
       } else if (playable) {
         const mins = Math.max(1, Math.round((plItem.buffered_secs || 0) / 60));
-        statusBadge = `<span class="badge ok num">可边下边看 · 已超前缓冲 ${mins} 分钟 (${pct}%${spd})</span>`;
-        descLine = esc(plItem.release_name || plItem.title);
+        statusBadge = `<span class="badge ok num">正在边下边看 · 已超前缓冲 ${mins} 分钟 (${pct}%${spd})</span>`;
+      } else if (plItem.status === "racing") {
+        statusBadge = `<span class="badge blue num">🏁 正在并发测速多条 4K 正片种子择优${spd}${peersTxt}…</span>`;
+      } else if (plItem.status === "paused_idle") {
+        statusBadge = `<span class="badge">已暂停待机（不占用下载队列）</span>`;
       } else if (plItem.status === "paused_quota") {
         statusBadge = `<span class="badge warn">${esc(plItem.error_msg || "已达宽带限额暂停")}</span>`;
-        descLine = esc(plItem.release_name || plItem.title);
       } else if (plItem.status === "failed") {
         statusBadge = `<span class="badge danger">下载异常：${esc(plItem.error_msg || "未找到可用源")}</span>`;
-        descLine = "可展开下方 4K 版本列表换一条片源重试";
+        descLine = "可展开下方 4K 版本列表换一条片源重试，或直接使用下方在线即播";
       } else {
         const stageTxt =
           plItem.status === "resolving"
-            ? "正在匹配最佳 4K 流化片源…"
-            : `正在连接 4K 种子并超前缓冲首段 (${pct}%${spd}${peersTxt})，预计十余秒后即可直接开播…`;
+            ? "正在匹配并并发测速最佳 4K 正片片源…"
+            : `⚡ 已优选最快种子，正在缓冲约 1 分钟起播首段 (${pct}%${spd}${peersTxt})…`;
         statusBadge = `<span class="badge blue num">${esc(stageTxt)}</span>`;
-        descLine = esc(plItem.release_name || plItem.title);
       }
 
       const epPillsHtml =
@@ -3152,25 +3226,36 @@
         `
           : "";
 
+      const fullDlBtn =
+        plItem.status !== "ready" && !plItem.full_preload
+          ? `<button type="button" class="ghost btn-sm" data-action="preload-item-action" data-item-id="${esc(plItem.id)}" data-sub-action="full_preload" title="无需一直开着播放器，直接在后台把整部 4K 下载完">⬇ 全片下载</button>`
+          : "";
+
       const actionBtns = playable
         ? `
-          <a class="primary btn-play-ok btn-sm" href="${esc(watchPath)}" style="text-decoration:none;">▶ 立即边下边看 4K</a>
-          <button type="button" class="secondary btn-sm" data-action="push-tv" data-path="${esc(watchPath)}" data-label="${esc(plItem.title)} (4K)">📺 推电视 4K 播放</button>
-          <button type="button" class="text-link danger" data-action="preload-delete" data-item-id="${esc(plItem.id)}">停止/移除</button>
+          <a class="primary btn-play-ok btn-sm" href="${esc(watchPath)}" data-action="confirm-watch-link" data-item-id="${esc(plItem.id)}" data-ep="${selEp}" style="text-decoration:none;">▶ 立即播放 4K</a>
+          <button type="button" class="secondary btn-sm" data-action="push-tv" data-item-id="${esc(plItem.id)}" data-ep="${selEp}" data-path="${esc(watchPath)}" data-label="${esc(plItem.title)} (4K)">📺 推电视 4K 播放</button>
+          ${fullDlBtn}
+          <button type="button" class="text-link danger" data-action="preload-delete" data-item-id="${esc(plItem.id)}">移除</button>
         `
-        : plItem.status === "paused_quota"
+        : plItem.status === "paused_idle"
           ? `
-          <button type="button" class="primary btn-sm" data-action="preload-item-action" data-item-id="${esc(plItem.id)}" data-sub-action="force">本次不限额继续</button>
-          <button type="button" class="text-link danger" data-action="preload-delete" data-item-id="${esc(plItem.id)}">取消移除</button>
+          <button type="button" class="primary btn-gold btn-sm" data-action="preload-item-action" data-item-id="${esc(plItem.id)}" data-sub-action="force">⚡ 继续缓冲首段</button>
+          <button type="button" class="text-link danger" data-action="preload-delete" data-item-id="${esc(plItem.id)}">移除</button>
         `
-          : `
-          <button type="button" class="ghost btn-sm" data-action="preload-delete" data-item-id="${esc(plItem.id)}">停止预载</button>
+          : plItem.status === "paused_quota"
+            ? `
+          <button type="button" class="primary btn-sm" data-action="preload-item-action" data-item-id="${esc(plItem.id)}" data-sub-action="force">本次不限额继续</button>
+          <button type="button" class="text-link danger" data-action="preload-delete" data-item-id="${esc(plItem.id)}">移除</button>
+        `
+            : `
+          <button type="button" class="ghost btn-sm" data-action="preload-delete" data-item-id="${esc(plItem.id)}">取消并释放队列</button>
         `;
 
       return `
         <section class="unified-section hero-4k ${playable ? "is-playable" : ""}">
           <div class="unified-sec-head">
-            <span class="unified-sec-kicker">⚡ 4K 超清原盘 · 边下边看 / 电视局域网直连</span>
+            <span class="unified-sec-kicker">⚡ 4K 超清原盘 · 并发赛马择优边下边看</span>
             <span class="unified-sec-meta num">${esc(quotaNote)}</span>
           </div>
           <div class="hero-4k-body">
@@ -3181,7 +3266,7 @@
             <div class="hero-4k-actions">${actionBtns}</div>
           </div>
           ${
-            plItem.status !== "ready" && plItem.status !== "failed"
+            plItem.status !== "ready" && plItem.status !== "failed" && !isStandby
               ? `<div class="preload-meter"><div class="preload-meter-fill" style="width:${Math.max(4, pct)}%"></div></div>`
               : ""
           }
@@ -3197,22 +3282,26 @@
             <span class="unified-sec-kicker">⚡ 4K 超清原盘 · 边下边看</span>
             <span class="unified-sec-meta num">${esc(quotaNote)}</span>
           </div>
-          <div class="help" style="margin:0;">正在优选可直接顺序流化的 4K HDR / 杜比视界片源…</div>
+          <div class="help" style="margin:0;">正在筛选正片 4K HDR / 杜比视界候选源（自动剔除纪录片与原盘目录）…</div>
         </section>
       `;
     }
 
+    const ridsCsv = topCands
+      .map((c) => c.id)
+      .filter(Boolean)
+      .join(",");
+    const candCount = topCands.length;
     const candDesc = bestCand
-      ? formatSearchDisplayTitle(bestCand)
-      : `自动匹配《${state.query}》最优 4K / 高清片源并开启顺序超前加载`;
+      ? `已匹配 ${candCount} 条正片源（首选：${formatSearchDisplayTitle(bestCand)}）`
+      : `按需检索《${state.query}》正片 4K 种子并并发测速择优`;
     const candSize = bestCand ? formatBytes(bestCand.size) || extractSizeFromName(bestCand.name) : "";
     const candRes = bestCand ? formatRes(effectiveResolution(bestCand)) : "4K";
-    const ridAttr = bestCand?.id ? ` data-rid="${esc(bestCand.id)}"` : "";
 
     return `
       <section class="unified-section hero-4k">
         <div class="unified-sec-head">
-          <span class="unified-sec-kicker">⚡ 4K 超清原盘 · 边下边看（缓冲十余秒即可开播）</span>
+          <span class="unified-sec-kicker">⚡ 4K 超清原盘 · 按需赛马择优边下边看</span>
           <span class="unified-sec-meta num">${esc(quotaNote)}</span>
         </div>
         <div class="hero-4k-body">
@@ -3221,11 +3310,12 @@
             <div class="hero-4k-sub">
               ${candRes ? `<span class="badge gold">${esc(candRes)} UHD</span>` : ""}
               ${candSize ? `<span class="num">${esc(candSize)}</span>` : ""}
-              <span>顺序分片超前加载 · 电视 [4K] 分类与网页同步秒播</span>
+              <span>并发测速择优最快种子 · 首段缓冲完即零网速待机，确定点播放才持续加载</span>
             </div>
           </div>
           <div class="hero-4k-actions">
-            <button type="button" class="primary btn-gold btn-sm" data-action="${bestCand?.id ? "preload-tv" : "preload-fav-query"}"${ridAttr} data-title="${esc(state.query)}">⚡ 开启 4K 边下边看</button>
+            <button type="button" class="primary btn-gold btn-sm" data-action="preload-race-watch" data-rids="${esc(ridsCsv)}" data-title="${esc(state.query)}">⚡ 准备 4K 边下边看</button>
+            <button type="button" class="ghost btn-sm" data-action="preload-race-full" data-rids="${esc(ridsCsv)}" data-title="${esc(state.query)}" title="直接在后台把整部 4K 离线下载到本地硬盘">⬇ 全片离线下载</button>
           </div>
         </div>
       </section>
@@ -3270,10 +3360,15 @@
           Math.max(0, Number(state.vodSelectedSrcByGroup.get(grp.groupKey) || 0))
         );
         const curSrc = grp.sources[selIdx] || grp.sources[0];
-        const watchPath0 = buildVodWatchPath(curSrc, 0);
         const cacheKey = `${curSrc.sourceKey}:${curSrc.vodId}`;
         const isExpanded = state.vodExpandedGroup === grp.groupKey;
         const epList = state.vodEpisodesCache.get(cacheKey) || null;
+        const selEpIdx = Math.min(
+          Math.max(0, (epList ? epList.length : 1) - 1),
+          Math.max(0, Number(state.vodSelectedEpByGroup.get(grp.groupKey) || 0))
+        );
+        const watchPathCur = buildVodWatchPath(curSrc, selEpIdx);
+        const playBtnText = epList && epList.length > 1 ? `▶ 播第 ${selEpIdx + 1} 集` : "▶ 立即播放";
         const epLoading = state.vodEpisodesLoading.has(cacheKey);
         const thumbUrl = grp.pic && /^https?:\/\//i.test(grp.pic) ? `/api/proxy?url=${encodeURIComponent(grp.pic)}` : "";
 
@@ -3292,12 +3387,16 @@
           } else if (epList && epList.length > 0) {
             const pills = epList
               .map((_u, eIdx) => {
-                const wp = buildVodWatchPath(curSrc, eIdx);
                 const epLabel = epList.length === 1 ? "正片" : `第 ${eIdx + 1} 集`;
-                return `<a class="ep-pill num" href="${esc(wp)}">${esc(epLabel)}</a>`;
+                const isCurEp = eIdx === selEpIdx;
+                return `<button type="button" class="ep-pill num ${isCurEp ? "is-ready active" : ""}" style="${isCurEp ? "border-color:#2997ff;color:#fff;" : ""}" data-action="vod-pick-ep" data-group="${esc(grp.groupKey)}" data-ep="${eIdx}">${esc(epLabel)}</button>`;
               })
               .join("");
-            epDrawerHtml = `<div class="ep-pills">${pills}</div>`;
+            const epHint =
+              epList.length > 1
+                ? `<div class="help" style="margin:6px 0 2px;font-size:12px;">点集数切换（当前选第 ${selEpIdx + 1} 集，可点“📺 推电视”投屏，或再点该集 / 点“${esc(playBtnText)}”网页播放）</div>`
+                : "";
+            epDrawerHtml = `${epHint}<div class="ep-pills">${pills}</div>`;
           } else {
             epDrawerHtml = `<div class="help">该线路暂未返回分集，可切换上方其他来源或直接点击「立即播放」。</div>`;
           }
@@ -3316,9 +3415,9 @@
                 <div class="vod-sources">${srcChips}</div>
               </div>
               <div class="row-actions">
-                <a class="primary btn-sm" href="${esc(watchPath0)}" style="text-decoration:none;">▶ 立即播放</a>
+                <a class="primary btn-sm" href="${esc(watchPathCur)}" style="text-decoration:none;">${esc(playBtnText)}</a>
                 <button type="button" class="ghost btn-sm" data-action="vod-toggle-eps" data-group="${esc(grp.groupKey)}">${isExpanded ? "收起选集" : "选集 ▾"}</button>
-                <button type="button" class="secondary btn-sm" data-action="push-tv" data-path="${esc(watchPath0)}" data-label="${esc(curSrc.name)}">📺 推电视</button>
+                <button type="button" class="secondary btn-sm" data-action="push-tv" data-path="${esc(watchPathCur)}" data-label="${esc(curSrc.name)}${epList && epList.length > 1 ? ` 第${selEpIdx + 1}集` : ""}">📺 推电视</button>
               </div>
             </div>
             ${epDrawerHtml}
@@ -3369,12 +3468,20 @@
             const spd = it.speed_bps > 0 ? ` · ${formatBytes(it.speed_bps)}/s` : "";
             const szText = it.total_bytes > 0 ? formatBytes(it.total_bytes) : "";
 
+            const isStandby = Boolean(it.standby || it.status === "paused_idle");
             let badge = `<span class="badge blue num">缓冲中 ${pct}%${spd}</span>`;
             if (it.status === "ready") {
-              badge = `<span class="badge ok">4K 已就绪 · 局域网秒播</span>`;
+              badge = `<span class="badge ok">4K 全片已就绪 · 局域网秒播</span>`;
+            } else if (playable && isStandby) {
+              const mins = Math.max(1, Math.round((it.buffered_secs || 0) / 60));
+              badge = `<span class="badge ok num">首段已就绪 (${mins} 分钟) · 待机零网速</span>`;
             } else if (playable) {
               const mins = Math.max(1, Math.round((it.buffered_secs || 0) / 60));
-              badge = `<span class="badge ok num">可边下边看 · 已缓冲 ${mins} 分钟 (${pct}%${spd})</span>`;
+              badge = `<span class="badge ok num">正在边下边看 · 已缓冲 ${mins} 分钟 (${pct}%${spd})</span>`;
+            } else if (it.status === "racing") {
+              badge = `<span class="badge blue num">🏁 并发测速择优中${spd}</span>`;
+            } else if (it.status === "paused_idle") {
+              badge = `<span class="badge">已暂停待机（零网速）</span>`;
             } else if (it.status === "paused_quota") {
               badge = `<span class="badge warn">${esc(it.error_msg || "已达限额暂停")}</span>`;
             } else if (it.status === "failed") {
@@ -3397,7 +3504,7 @@
               <li class="row-item" style="flex-direction:column;align-items:stretch;gap:8px;">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
                   <div class="row-main">
-                    <div class="row-title">${esc(it.title)} ${it.favorite ? `<span class="badge gold">收藏常驻</span>` : `<span class="badge">${st.stale_days}天未看自动换批</span>`}</div>
+                    <div class="row-title">${esc(it.title)} ${it.full_preload ? `<span class="badge gold">全片离线下载</span>` : `<span class="badge">按需边下边看</span>`}</div>
                     <div class="row-sub">
                       ${badge}
                       ${szText ? `<span class="num">${esc(szText)}</span>` : ""}
@@ -3407,21 +3514,27 @@
                   <div class="row-actions">
                     ${
                       playable
-                        ? `<a class="primary btn-play-ok btn-sm" href="${esc(watchPath)}" style="text-decoration:none;">▶ 边下边看</a>
-                           <button type="button" class="secondary btn-sm" data-action="push-tv" data-path="${esc(watchPath)}" data-label="${esc(it.title)} (4K)">📺 推电视</button>`
+                        ? `<a class="primary btn-play-ok btn-sm" href="${esc(watchPath)}" data-action="confirm-watch-link" data-item-id="${esc(it.id)}" data-ep="${selEp}" style="text-decoration:none;">▶ 立即播放</a>
+                           <button type="button" class="secondary btn-sm" data-action="push-tv" data-item-id="${esc(it.id)}" data-ep="${selEp}" data-path="${esc(watchPath)}" data-label="${esc(it.title)} (4K)">📺 推电视</button>`
                         : ""
                     }
                     ${
-                      it.status === "paused_quota"
-                        ? `<button type="button" class="primary btn-sm" data-action="preload-item-action" data-item-id="${esc(it.id)}" data-sub-action="force">本次继续</button>`
+                      it.status !== "ready" && !it.full_preload
+                        ? `<button type="button" class="ghost btn-sm" data-action="preload-item-action" data-item-id="${esc(it.id)}" data-sub-action="full_preload">⬇ 全片下载</button>`
                         : ""
                     }
-                    <button type="button" class="text-link muted" data-action="preload-item-action" data-item-id="${esc(it.id)}" data-sub-action="${it.favorite ? "unfavorite" : "favorite"}">${it.favorite ? "改为可轮换" : "设为常驻"}</button>
-                    <button type="button" class="text-link danger" data-action="preload-delete" data-item-id="${esc(it.id)}">停止/删除</button>
+                    ${
+                      ["racing", "downloading", "streaming"].includes(it.status) && !isStandby
+                        ? `<button type="button" class="text-link muted" data-action="preload-item-action" data-item-id="${esc(it.id)}" data-sub-action="pause">暂停</button>`
+                        : it.status === "paused_quota" || (it.status === "paused_idle" && !playable)
+                          ? `<button type="button" class="primary btn-sm" data-action="preload-item-action" data-item-id="${esc(it.id)}" data-sub-action="force">继续</button>`
+                          : ""
+                    }
+                    <button type="button" class="text-link danger" data-action="preload-delete" data-item-id="${esc(it.id)}">移除</button>
                   </div>
                 </div>
                 ${
-                  it.status !== "ready" && it.status !== "failed"
+                  it.status !== "ready" && it.status !== "failed" && !isStandby
                     ? `<div class="preload-meter" style="margin-top:2px;"><div class="preload-meter-fill" style="width:${Math.max(4, pct)}%"></div></div>`
                     : ""
                 }
@@ -3430,16 +3543,15 @@
             `;
           })
           .join("")
-      : `<div class="empty-row"><span>当前没有正在下载或已预载的 4K 影片。搜任意电影/剧集点「⚡ 开启 4K 边下边看」即可开始超前缓冲。</span><button type="button" class="primary btn-sm" data-action="preload-rotate">↻ 自动挑一批精选 4K</button></div>`;
+      : `<div class="empty-row"><span>当前没有任何任务占用下载队列。搜任意电影/剧集点「⚡ 准备 4K 边下边看」才会按需测速缓冲。</span></div>`;
 
     return `
       <div class="drawer-head">
         <div class="drawer-head-left">
           <h2 class="drawer-title" id="drawer-title">4K 边下边看与宽带限额队列</h2>
-          <span class="drawer-sub num">家庭千兆局域网直连电视 · 零做种上传保护</span>
+          <span class="drawer-sub num">按需启动不占队列 · 确定播放才持续加载 · 零后台做种</span>
         </div>
         <div class="drawer-head-right">
-          <button type="button" class="ghost btn-sm" data-action="preload-rotate">↻ 换一批精选</button>
           <button type="button" class="secondary btn-sm" data-action="open-settings-preload">调整限额</button>
         </div>
         <button type="button" class="icon-close" data-action="close-drawer" aria-label="关闭">×</button>
@@ -3557,8 +3669,8 @@
         }
 
         const preloadBtn =
-          unified && !isRawDiscName(it.name)
-            ? `<button type="button" class="primary btn-gold btn-sm" data-action="preload-tv" data-rid="${esc(it.id)}" title="使用此 4K/高清版本开启顺序超前加载边下边看">⚡ 边下边看此版</button>`
+          unified && !isRawDiscName(it.name) && !isDerivativeDocName(it.name, state.query)
+            ? `<button type="button" class="primary btn-gold btn-sm" data-action="preload-single-release" data-rid="${esc(it.id)}" title="切换到此版本开启顺序超前加载边下边看">⚡ 边下边看此版</button>`
             : "";
 
         const displayTitle = formatSearchDisplayTitle(it);
@@ -3607,8 +3719,8 @@
           <button type="button" class="icon-close" data-action="close-drawer" aria-label="关闭">×</button>
         </div>
         <div class="drawer-body">
-          ${hero4kHtml}
-          ${vodHtml}
+          <div id="hero-4k-slot">${hero4kHtml}</div>
+          <div id="vod-section-slot">${vodHtml}</div>
           <details class="more-4k-fold" id="more-4k-fold" ${state.more4kOpen ? "open" : ""}>
             <summary>${foldSummaryLabel}</summary>
             <div style="display:flex;justify-content:flex-end;margin:4px 0 8px;">
@@ -3697,11 +3809,6 @@
           watchBtn = `<button type="button" class="ghost btn-sm" data-action="watch-item" data-wid="${esc(w.id)}">开启追更</button>`;
         }
 
-        const onlineRowUrl = buildHostSearchUrl(clean);
-        const onlineRowLink = onlineRowUrl
-          ? `<a class="text-link" href="${esc(onlineRowUrl)}" style="text-decoration:none;">在线播</a>`
-          : "";
-
         return `
           <li class="row-item">
             <div class="row-main">
@@ -3709,7 +3816,6 @@
               <div class="row-sub">${badge}${w.year ? `<span class="num">${esc(w.year)}</span>` : ""}</div>
             </div>
             <div class="row-actions">
-              ${onlineRowLink}
               <button type="button" class="text-link muted" data-action="focus-on-stage" data-key="wl-${esc(w.id)}" data-wl-id="${esc(w.id)}" data-clean="${esc(clean.toLowerCase())}">舞台定位</button>
               ${watchBtn}
               ${extraBtn}
@@ -4324,14 +4430,14 @@
     }
   }
 
-  function closeDialog({ fromPopstate = false } = {}) {
+  function closeDialog({ fromPopstate = false, keepHistory = false } = {}) {
     stopQrPoll();
     state.qr = null;
     state.folderReqSeq += 1;
     state.folderBrowser = null;
     if (!dialogEl.open || state.dialogClosing) return;
     state.dialogClosing = true;
-    if (!fromPopstate) {
+    if (!fromPopstate && !keepHistory) {
       const targetDepth = state.drawerMode ? (state.returnToSheet ? 2 : 1) : 0;
       popOverlayHistoryTo(targetDepth);
     }
@@ -4561,13 +4667,9 @@ volumes:
                 <input id="pl-stale-days" class="input num" type="number" min="1" max="180" step="1" value="${esc(pst.stale_days)}" />
               </div>
             </div>
-            <label class="toggle-row">
-              <input id="pl-auto-preload" type="checkbox" ${pst.auto_preload ? "checked" : ""} />
-              <span>空闲时自动在限额内预载精选 4K 电影与剧集（未收藏项到期自动换一批）</span>
-            </label>
             <div class="btn-row">
               <button type="submit" id="settings-preload-submit" class="primary btn-sm">保存限额设置</button>
-              <button type="button" class="ghost btn-sm" data-action="open-preload-from-settings">打开 4K 预载队列</button>
+              <button type="button" class="ghost btn-sm" data-action="open-preload-from-settings">查看当前 4K 队列</button>
             </div>
           </form>
         </section>
@@ -4719,9 +4821,14 @@ volumes:
             <div class="sub-block">
               <h4>手动提交磁力链</h4>
               <form id="manual-import-form" class="stack">
-                <input id="imp-title" class="input" type="text" placeholder="片名，例如 沙丘 2 2024" required />
+                <input id="imp-title" class="input" type="text" placeholder="片名，例如 星际穿越 2014" required />
                 <input id="imp-magnet" class="input" type="text" placeholder="magnet:?xt=urn:btih:..." required />
                 <div class="btn-row">
+                  ${
+                    d.preload_enabled
+                      ? `<button type="button" class="primary btn-gold btn-sm" data-action="manual-magnet-preload">⚡ 用此磁力开启 4K 边下边看</button>`
+                      : ""
+                  }
                   <button type="submit" class="ghost btn-sm">${d.mode === "115" && d.has_115 ? "存到 115" : "保存到本地列表"}</button>
                 </div>
               </form>
@@ -4800,9 +4907,34 @@ volumes:
   }
 
   function hasActivePreloadJobs() {
-    return (state.preloadData?.items || []).some((it) =>
-      ["resolving", "queued", "downloading", "streaming", "remuxing"].includes(it.status)
+    return (state.preloadData?.items || []).some(
+      (it) =>
+        ["resolving", "queued", "racing", "downloading", "remuxing"].includes(it.status) ||
+        (it.status === "streaming" && !it.standby)
     );
+  }
+
+  async function loadPreloadState() {
+    if (!state.data?.preload_enabled || state.data?.demo_mode) return;
+    try {
+      const pd = await api("/api/cue/preload");
+      state.preloadData = pd;
+      if (!(dialogEl.open && !state.dialogClosing)) {
+        // Zero-flicker targeted update when Search Drawer is open: patch ONLY #hero-4k-slot + topbar!
+        const heroSlot = state.drawerMode === "search" ? $("#hero-4k-slot", drawerContent) : null;
+        if (heroSlot) {
+          renderTopbarAndDock();
+          const { deduped } = state.searching ? { deduped: [] } : getProcessedSearchItems();
+          heroSlot.innerHTML = render4kHeroSectionHtml(deduped);
+        } else {
+          refreshLiveSurfaces();
+        }
+      }
+    } catch {
+      // 忽略瞬时网络抖动
+    } finally {
+      scheduleNextPreloadPoll();
+    }
   }
 
   function scheduleNextPreloadPoll() {
@@ -4818,22 +4950,7 @@ volumes:
     state.preloadPollTimer = setTimeout(() => {
       if (!document.hidden) loadPreloadState();
       else scheduleNextPreloadPoll();
-    }, fast ? 2000 : 8500);
-  }
-
-  async function loadPreloadState() {
-    if (!state.data?.preload_enabled || state.data?.demo_mode) return;
-    try {
-      const pd = await api("/api/cue/preload");
-      state.preloadData = pd;
-      if (!(dialogEl.open && !state.dialogClosing)) {
-        refreshLiveSurfaces();
-      }
-    } catch {
-      // 忽略瞬时网络抖动
-    } finally {
-      scheduleNextPreloadPoll();
-    }
+    }, fast ? 1600 : 8500);
   }
 
   async function ensureVodSources(signal) {
@@ -4854,13 +4971,17 @@ volumes:
     state.vodItems = [];
     state.vodExpandedGroup = "";
     state.vodSelectedSrcByGroup.clear();
+    state.vodSelectedEpByGroup.clear();
     let renderTimer = null;
     const flushVodUi = () => {
       renderTimer = null;
       if (seq !== state.searchSeq || state.drawerMode !== "search") return;
-      const foldEl = $("#more-4k-fold", drawerContent);
-      if (foldEl) state.more4kOpen = Boolean(foldEl.open);
-      updateDrawerHtmlPreservingScroll(renderSearchDrawerHtml(false));
+      const vodSlot = $("#vod-section-slot", drawerContent);
+      if (vodSlot) {
+        vodSlot.innerHTML = renderVodSectionHtml();
+      } else {
+        updateDrawerHtmlPreservingScroll(renderSearchDrawerHtml(false));
+      }
     };
     const scheduleFlush = () => {
       if (!renderTimer) renderTimer = setTimeout(flushVodUi, 220);
@@ -4922,9 +5043,12 @@ volumes:
       if (seq === state.searchSeq) {
         state.vodSearching = false;
         if (state.drawerMode === "search") {
-          const foldEl = $("#more-4k-fold", drawerContent);
-          if (foldEl) state.more4kOpen = Boolean(foldEl.open);
-          updateDrawerHtmlPreservingScroll(renderSearchDrawerHtml(false));
+          const vodSlot = $("#vod-section-slot", drawerContent);
+          if (vodSlot) {
+            vodSlot.innerHTML = renderVodSectionHtml();
+          } else {
+            updateDrawerHtmlPreservingScroll(renderSearchDrawerHtml(false));
+          }
         }
       }
     }
@@ -5563,7 +5687,7 @@ volumes:
       } else if (action === "open-preload") {
         openPreloadDrawer();
       } else if (action === "open-preload-from-settings") {
-        closeDialog();
+        closeDialog({ keepHistory: true });
         openPreloadDrawer();
       } else if (action === "open-settings-preload") {
         const hadDrawer = Boolean(state.drawerMode);
@@ -5579,7 +5703,28 @@ volumes:
         renderTopbarAndDock();
         closeDialog();
         showToast("已解除此设备的客厅电视配对");
+      } else if (action === "confirm-watch-link") {
+        // Wake standby torrent immediately as browser navigates to /watch
+        const itemId = btn.dataset.itemId || "";
+        const epNum = Math.max(0, parseInt(btn.dataset.ep || "0", 10) || 0);
+        if (itemId) {
+          fetch(withBase(`/api/cue/preload/items/${encodeURIComponent(itemId)}/action`), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "watch_now", episode_index: epNum }),
+            keepalive: true,
+          }).catch(() => {});
+        }
+        return;
       } else if (action === "push-tv") {
+        const itemId = btn.dataset.itemId || "";
+        const epNum = Math.max(0, parseInt(btn.dataset.ep || "0", 10) || 0);
+        if (itemId) {
+          api(`/api/cue/preload/items/${encodeURIComponent(itemId)}/action`, {
+            method: "POST",
+            body: { action: "watch_now", episode_index: epNum },
+          }).catch(() => {});
+        }
         const watchPath = btn.dataset.path || "";
         const label = btn.dataset.label || state.query || "影片";
         if (watchPath) await pushPathToTv(watchPath, label, btn);
@@ -5641,75 +5786,140 @@ volumes:
         const idx = Math.max(0, parseInt(btn.dataset.idx || "0", 10) || 0);
         if (gk) {
           state.vodSelectedSrcByGroup.set(gk, idx);
+          state.vodSelectedEpByGroup.set(gk, 0);
           if (state.vodExpandedGroup === gk) {
             const grp = groupVodResults(state.vodItems).find((g) => g.groupKey === gk);
             const src = grp?.sources?.[idx];
             if (src) void loadVodGroupEpisodes(src);
           }
-          updateDrawerHtmlPreservingScroll(renderSearchDrawerHtml(false));
+          const vodSlot = $("#vod-section-slot", drawerContent);
+          if (vodSlot) vodSlot.innerHTML = renderVodSectionHtml();
+        }
+      } else if (action === "vod-pick-ep") {
+        const gk = btn.dataset.group || "";
+        const epIdx = Math.max(0, parseInt(btn.dataset.ep || "0", 10) || 0);
+        if (gk) {
+          const prevEp = Number(state.vodSelectedEpByGroup.get(gk) || 0);
+          state.vodSelectedEpByGroup.set(gk, epIdx);
+          const grp = groupVodResults(state.vodItems).find((g) => g.groupKey === gk);
+          const selIdx = Number(state.vodSelectedSrcByGroup.get(gk) || 0);
+          const src = grp?.sources?.[selIdx] || grp?.sources?.[0];
+          const vodSlot = $("#vod-section-slot", drawerContent);
+          if (vodSlot) vodSlot.innerHTML = renderVodSectionHtml();
+          if (src && prevEp === epIdx) {
+            window.location.assign(buildVodWatchPath(src, epIdx));
+          }
         }
       } else if (action === "vod-toggle-eps") {
         const gk = btn.dataset.group || "";
         if (!gk) return;
         if (state.vodExpandedGroup === gk) {
           state.vodExpandedGroup = "";
-          updateDrawerHtmlPreservingScroll(renderSearchDrawerHtml(false));
+          const vodSlot = $("#vod-section-slot", drawerContent);
+          if (vodSlot) vodSlot.innerHTML = renderVodSectionHtml();
         } else {
           state.vodExpandedGroup = gk;
           const grp = groupVodResults(state.vodItems).find((g) => g.groupKey === gk);
           const selIdx = Number(state.vodSelectedSrcByGroup.get(gk) || 0);
           const src = grp?.sources?.[selIdx] || grp?.sources?.[0];
-          updateDrawerHtmlPreservingScroll(renderSearchDrawerHtml(false));
+          const vodSlot = $("#vod-section-slot", drawerContent);
+          if (vodSlot) vodSlot.innerHTML = renderVodSectionHtml();
           if (src) await loadVodGroupEpisodes(src);
         }
-      } else if (action === "preload-tv") {
+      } else if (action === "preload-race-watch" || action === "preload-race-full") {
+        const fullPreload = action === "preload-race-full";
+        const title = (btn.dataset.title || state.query || "").trim();
+        const rids = String(btn.dataset.rids || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (!title || btn.disabled) return;
+        btn.disabled = true;
+        btn.textContent = fullPreload ? "启动离线预载…" : "启动并发测速…";
+        try {
+          await api("/api/cue/preload/favorite", {
+            method: "POST",
+            body: {
+              title,
+              resource_ids: rids,
+              is_tv: activeDeckKey() === "tv" || /第.+季|S\d{1,2}|全\d+集/i.test(title),
+              favorite: true,
+              full_preload: fullPreload,
+              preempt: true,
+            },
+          });
+          await loadPreloadState();
+          showToast(
+            fullPreload
+              ? `⬇ 《${title}》已启动并发测速全片离线下载`
+              : `🏁 《${title}》已启动多种子并发测速择优，缓冲完首段后自动待机等您点播`
+          );
+        } catch (err) {
+          if (btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = fullPreload ? "⬇ 全片离线下载" : "⚡ 准备 4K 边下边看";
+          }
+          showToast(sanitizeUserErrorMessage(err, "启动 4K 测速缓冲失败"));
+        }
+      } else if (action === "preload-single-release") {
         const rid = btn.dataset.rid;
         if (!rid || btn.disabled) return;
         btn.disabled = true;
         const orig = btn.textContent;
-        btn.textContent = "开启缓冲…";
+        btn.textContent = "切换此版中…";
         try {
           await api("/api/cue/preload/favorite", {
             method: "POST",
             body: {
               resource_id: rid,
               title: (btn.dataset.title || state.query || "").trim(),
-              is_tv: activeDeckKey() === "tv" || /第.+季|S\d{2}|全\d+集/i.test(state.query || ""),
+              is_tv: activeDeckKey() === "tv" || /第.+季|S\d{1,2}|全\d+集/i.test(state.query || ""),
               favorite: true,
+              full_preload: false,
+              preempt: true,
+              switch_release: true,
             },
           });
           await loadPreloadState();
-          showToast("⚡ 已启动 4K 顺序超前加载，十余秒缓冲完首段即可直接边下边看");
+          const bodyEl = $(".drawer-body", drawerContent);
+          if (bodyEl) bodyEl.scrollTo({ top: 0, behavior: "smooth" });
+          showToast("⚡ 已切换到所选 4K 版本，正在超前缓冲起播首段");
         } catch (err) {
           if (btn.isConnected) {
             btn.disabled = false;
             btn.textContent = orig;
           }
-          showToast(sanitizeUserErrorMessage(err, "启动 4K 边下边看失败"));
+          showToast(sanitizeUserErrorMessage(err, "切换 4K 版本失败"));
         }
-      } else if (action === "preload-fav-query") {
-        const title = (btn.dataset.title || state.query || "").trim();
-        if (!title || btn.disabled) return;
+      } else if (action === "manual-magnet-preload") {
+        const title = ($("#imp-title")?.value || "").trim();
+        const magnet = ($("#imp-magnet")?.value || "").trim();
+        if (!title || !magnet) {
+          showToast("请先填写片名与 magnet:? 磁力链接");
+          return;
+        }
         btn.disabled = true;
-        const orig = btn.textContent;
-        btn.textContent = "开启缓冲…";
         try {
           await api("/api/cue/preload/favorite", {
             method: "POST",
             body: {
               title,
-              is_tv: activeDeckKey() === "tv" || /第.+季|S\d{2}|全\d+集/i.test(title),
+              magnet,
+              release_name: title,
               favorite: true,
+              full_preload: false,
+              preempt: true,
+              switch_release: true,
             },
           });
+          closeDialog({ keepHistory: true });
           await loadPreloadState();
-          showToast(`⚡ 《${title}》已启动 4K 顺序超前加载，缓冲完首段即可在电视或网页边下边看`);
+          openPreloadDrawer();
+          showToast(`⚡ 已启动《${title}》自定义磁力 4K 边下边看`);
         } catch (err) {
-          if (btn.isConnected) {
-            btn.disabled = false;
-            btn.textContent = orig;
-          }
-          showToast(sanitizeUserErrorMessage(err, "启动 4K 边下边看失败"));
+          showToast(sanitizeUserErrorMessage(err, "磁力格式无效或启动失败"));
+        } finally {
+          if (btn.isConnected) btn.disabled = false;
         }
       } else if (action === "save-115") {
         const rid = btn.dataset.rid;
@@ -6060,6 +6270,26 @@ volumes:
   drawerContent.addEventListener("pointerover", prewarmRowOnApproach, { passive: true });
   drawerContent.addEventListener("touchstart", prewarmRowOnApproach, { passive: true });
 
+  // Sync <details id="more-4k-fold"> toggle state and hide broken third-party VOD thumbnails cleanly
+  drawerContent.addEventListener(
+    "toggle",
+    (e) => {
+      if (e.target && e.target.id === "more-4k-fold") {
+        state.more4kOpen = Boolean(e.target.open);
+      }
+    },
+    true
+  );
+  drawerContent.addEventListener(
+    "error",
+    (e) => {
+      if (e.target && e.target.classList && e.target.classList.contains("vod-thumb")) {
+        e.target.hidden = true;
+      }
+    },
+    true
+  );
+
   async function loadVodGroupEpisodes(srcItem) {
     const cacheKey = `${srcItem.sourceKey}:${srcItem.vodId}`;
     if (state.vodEpisodesCache.has(cacheKey) || state.vodEpisodesLoading.has(cacheKey)) return;
@@ -6072,7 +6302,8 @@ volumes:
     if (!matchedCfg.url) return;
     state.vodEpisodesLoading.add(cacheKey);
     if (state.drawerMode === "search") {
-      updateDrawerHtmlPreservingScroll(renderSearchDrawerHtml(false));
+      const vodSlot = $("#vod-section-slot", drawerContent);
+      if (vodSlot) vodSlot.innerHTML = renderVodSectionHtml();
     }
     try {
       const sp = new URLSearchParams({
@@ -6091,7 +6322,8 @@ volumes:
     } finally {
       state.vodEpisodesLoading.delete(cacheKey);
       if (state.drawerMode === "search") {
-        updateDrawerHtmlPreservingScroll(renderSearchDrawerHtml(false));
+        const vodSlot = $("#vod-section-slot", drawerContent);
+        if (vodSlot) vodSlot.innerHTML = renderVodSectionHtml();
       }
     }
   }
@@ -6106,7 +6338,7 @@ volumes:
       const weekly = Math.max(daily, Number($("#pl-weekly-gb")?.value || 500));
       const dlMbps = Math.max(5, Number($("#pl-dl-mbps")?.value || 100));
       const staleDays = Math.max(1, Number($("#pl-stale-days")?.value || 14));
-      const autoPreload = Boolean($("#pl-auto-preload")?.checked);
+      const autoPreload = false;
       if (submitBtn) submitBtn.disabled = true;
       try {
         await api("/api/cue/preload/settings", {
