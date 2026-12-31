@@ -420,6 +420,34 @@ class P115FolderBody(Model):
     create: bool = False
 
 
+class PreloadFavoriteProxyBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    resource_id: str = ""
+    title: str = ""
+    is_tv: bool = False
+    year: int | None = None
+    cover: str = ""
+    douban_id: str = ""
+    magnet: str = ""
+    release_name: str = ""
+    resolution: int = 2160
+    total_bytes: int = 0
+    favorite: bool = True
+    force_quota: bool = False
+
+
+CURATED_POSTER_COVERS: dict[str, str] = {
+    "26647087": "https://img2.doubanio.com/view/photo/m_ratio_poster/public/p2886492721.jpg",
+    "34937650": "https://img9.doubanio.com/view/photo/m_ratio_poster/public/p2908141454.jpg",
+    "2373195": "https://img2.doubanio.com/view/photo/m_ratio_poster/public/p1417684522.jpg",
+    "30291829": "https://img9.doubanio.com/view/photo/m_ratio_poster/public/p2903864175.jpg",
+    "35675601": "https://img3.doubanio.com/view/photo/m_ratio_poster/public/p2914084693.jpg",
+    "35651345": "https://img1.doubanio.com/view/photo/m_ratio_poster/public/p2915730990.jpg",
+    "34874646": "https://img9.doubanio.com/view/photo/m_ratio_poster/public/p2902263464.jpg",
+    "36283118": "https://img1.doubanio.com/view/photo/m_ratio_poster/public/p2907731538.jpg",
+}
+
+
 class ShortcutBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
     query: str = Field(default="", max_length=300)
@@ -644,6 +672,26 @@ def create_app(
     ltv_proxy_secret = (os.environ.get("CUE_LTV_PROXY_SECRET") or "").strip()
     internal_token = (os.environ.get("CUE_INTERNAL_TOKEN") or "").strip()
     host_home_url = (os.environ.get("CUE_HOST_HOME_URL") or "").strip()
+    preload_url = (os.environ.get("CUE_PRELOAD_URL") or "").strip().rstrip("/")
+    preload_token = (os.environ.get("CUE_PRELOAD_TOKEN") or "").strip()
+
+    def _call_preloader(method: str, path: str, payload: dict | None = None) -> dict:
+        if not preload_url:
+            raise ValueError("电视 4K 预载服务尚未连接")
+        hdrs = {"Accept": "application/json"}
+        if preload_token:
+            hdrs["X-Preload-Token"] = preload_token
+        import httpx as _httpx
+
+        with _httpx.Client(timeout=12.0, trust_env=False) as hc:
+            r = hc.request(method, f"{preload_url}{path}", json=payload, headers=hdrs)
+            if r.status_code >= 400:
+                try:
+                    detail = r.json().get("detail") or f"预载服务返回错误 ({r.status_code})"
+                except Exception:
+                    detail = f"预载服务返回错误 ({r.status_code})"
+                raise ValueError(detail)
+            return r.json()
 
     def _compute_shortcut_key() -> str:
         if is_demo or not store.token:
@@ -1247,7 +1295,7 @@ def create_app(
                 fail_ts = poster_failures.get(subject_id, 0.0)
                 if fail_ts and now - fail_ts < poster_fail_ttl:
                     return JSONResponse({"detail": "海报暂时无法获取"}, status_code=502)
-            cover = store.watchlist_cover(subject_id)
+            cover = store.watchlist_cover(subject_id) or CURATED_POSTER_COVERS.get(subject_id, "")
             if not cover:
                 return JSONResponse({"detail": "海报不存在"}, status_code=404)
             if not poster_sem.acquire(timeout=2.0):
@@ -1392,6 +1440,7 @@ def create_app(
             "lan_url": _compute_lan_url(request),
             "shortcut_key": _compute_shortcut_key() if (_is_external and eff_remote_pw) else "",
             "host_home_url": host_home_url,
+            "preload_enabled": bool(preload_url),
             "sso_authenticated": _has_valid_ltv_session(request) if request is not None else False,
             "remote_password_enabled": eff_remote_pw,
             "is_external_request": _is_external,
@@ -1784,6 +1833,65 @@ def create_app(
             media_type="application/octet-stream",
             filename="Cue.shortcut",
         )
+
+    @app.get("/api/cue/preload")
+    def api_cue_preload_state():
+        if is_demo or not preload_url:
+            return {"available": False, "items": [], "usage": None, "settings": None}
+        try:
+            data = _call_preloader("GET", "/api/preload/state")
+            data["available"] = True
+            return data
+        except Exception as exc:
+            return {"available": False, "items": [], "error": str(exc)}
+
+    @app.post("/api/cue/preload/favorite")
+    def api_cue_preload_favorite(body: PreloadFavoriteProxyBody):
+        _guard_demo()
+        payload = body.model_dump()
+        rid = (body.resource_id or "").strip()
+        if rid:
+            res_item = store.resource(rid)
+            if not res_item:
+                raise ValueError("片源记录已过期，请重新搜索后再点预载")
+            mag = res_item.get("magnet") or engine.resolve(rid)
+            payload["magnet"] = mag
+            payload["title"] = (body.title or res_item.get("title") or "").strip()
+            payload["release_name"] = res_item.get("name") or payload["title"]
+            payload["resolution"] = int(res_item.get("resolution") or 2160)
+            payload["total_bytes"] = int(res_item.get("size") or 0)
+            if body.year is None and res_item.get("year"):
+                payload["year"] = res_item["year"]
+        payload.pop("resource_id", None)
+        if not payload.get("title"):
+            raise ValueError("请提供影片或剧集名称")
+        return _call_preloader("POST", "/api/preload/favorite", payload)
+
+    @app.post("/api/cue/preload/settings")
+    async def api_cue_preload_settings(request: Request):
+        _guard_demo()
+        raw = await request.json()
+        return _call_preloader("POST", "/api/preload/settings", raw if isinstance(raw, dict) else {})
+
+    @app.post("/api/cue/preload/rotate")
+    def api_cue_preload_rotate():
+        _guard_demo()
+        return _call_preloader("POST", "/api/preload/rotate", {})
+
+    @app.delete("/api/cue/preload/items/{item_id}")
+    def api_cue_preload_delete(item_id: str):
+        _guard_demo()
+        if not re.fullmatch(r"pl_[a-f0-9]{12}", item_id):
+            raise ValueError("无效的预载条目 ID")
+        return _call_preloader("DELETE", f"/api/preload/items/{item_id}")
+
+    @app.post("/api/cue/preload/items/{item_id}/action")
+    async def api_cue_preload_item_action(item_id: str, request: Request):
+        _guard_demo()
+        if not re.fullmatch(r"pl_[a-f0-9]{12}", item_id):
+            raise ValueError("无效的预载条目 ID")
+        raw = await request.json()
+        return _call_preloader("POST", f"/api/preload/items/{item_id}/action", raw if isinstance(raw, dict) else {})
 
     @app.get("/api/diagnostics")
     def diagnostics():

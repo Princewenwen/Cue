@@ -5,6 +5,7 @@
   const contentEl = $("#content");
   const dockWrap = $("#dock-wrap");
   const tabFeatured = $("#tab-featured");
+  const tabTv = $("#tab-tv");
   const tabMine = $("#tab-mine");
   const mineCountEl = $("#mine-count");
   const openSheetBtn = $("#open-sheet-btn");
@@ -266,6 +267,89 @@
     },
   ];
 
+  const FEATURED_SERIES = [
+    {
+      key: "tv-3body",
+      title: "三体",
+      searchQuery: "三体",
+      year: 2023,
+      spec: "4K 杜比视界 · 全集",
+      poster: "/api/posters/26647087",
+      paletteKey: "interstellar",
+      isTv: true,
+    },
+    {
+      key: "tv-joyoflife2",
+      title: "庆余年 第二季",
+      searchQuery: "庆余年 第二季",
+      year: 2024,
+      spec: "4K UHD · 全36集",
+      poster: "/api/posters/34937650",
+      paletteKey: "dune2",
+      isTv: true,
+    },
+    {
+      key: "tv-breakingbad",
+      title: "绝命毒师",
+      searchQuery: "绝命毒师",
+      year: 2008,
+      spec: "4K UHD · 1-5季典藏",
+      poster: "/api/posters/2373195",
+      paletteKey: "district9",
+      isTv: true,
+    },
+    {
+      key: "tv-shogun",
+      title: "幕府将军",
+      searchQuery: "幕府将军",
+      year: 2024,
+      spec: "4K HDR · 艾美奖最佳剧集",
+      poster: "/api/posters/30291829",
+      paletteKey: "oppenheimer",
+      isTv: true,
+    },
+    {
+      key: "tv-arcane2",
+      title: "双城之战 第二季",
+      searchQuery: "双城之战 第二季",
+      year: 2024,
+      spec: "4K HDR · 杜比全景声",
+      poster: "/api/posters/35675601",
+      paletteKey: "spiderverse",
+      isTv: true,
+    },
+    {
+      key: "tv-squidgame2",
+      title: "鱿鱼游戏 第二季",
+      searchQuery: "鱿鱼游戏 第二季",
+      year: 2024,
+      spec: "4K 杜比视界 · 全7集",
+      poster: "/api/posters/35651345",
+      paletteKey: "inthemoodforlove",
+      isTv: true,
+    },
+    {
+      key: "tv-blossoms",
+      title: "繁花",
+      searchQuery: "繁花",
+      year: 2023,
+      spec: "4K UHD · 王家卫导演",
+      poster: "/api/posters/34874646",
+      paletteKey: "budapest",
+      isTv: true,
+    },
+    {
+      key: "tv-darkmatter",
+      title: "人生复本",
+      searchQuery: "人生复本",
+      year: 2024,
+      spec: "4K 杜比视界 · 科幻悬疑",
+      poster: "/api/posters/36283118",
+      paletteKey: "bladerunner2049",
+      isTv: true,
+    },
+  ];
+
   const LOCAL_POSTER_MATCHERS = [
     { re: /沙丘\s*2|dune.*two/i, poster: "/static/posters/dune2.jpg", paletteKey: "dune2" },
     { re: /奥本海默|oppenheimer/i, poster: "/static/posters/oppenheimer.jpg", paletteKey: "oppenheimer" },
@@ -297,9 +381,11 @@
   const state = {
     data: null,
     view: "home", // "home" | "setup"
-    deck: "featured", // "featured" | "mine"
+    deck: "featured", // "featured" | "tv" | "mine"
+    preloadData: null,
     savedPosByDeck: {
       featured: 0, // len >= 8 默认停在第 1 张 (index 0 -> 显示 1 / 8)
+      tv: 0,
       mine: 0,
     },
     mineInitialized: false,
@@ -1539,11 +1625,49 @@
   }
 
   function activeDeckKey() {
-    return state.deck === "mine" ? "mine" : "featured";
+    if (state.deck === "mine") return "mine";
+    if (state.deck === "tv") return "tv";
+    return "featured";
+  }
+
+  function buildTvDeck() {
+    const d = state.data;
+    const is115Mode = d?.mode === "115";
+    const { byCleanTitle } = taskMaps();
+    return FEATURED_SERIES.map((f) => {
+      const matchedTask = is115Mode ? byCleanTitle.get(cleanMovieTitle(f.title).toLowerCase()) : null;
+      let statusTone = "";
+      let metaText = `${f.year} · ${f.spec}`;
+      if (is115Mode && matchedTask?.status === "completed") {
+        statusTone = "ok";
+        metaText = `${f.year} · 已入库 115`;
+      } else if (
+        is115Mode &&
+        matchedTask &&
+        ["queued", "submitted", "downloading", "downloaded"].includes(matchedTask.status)
+      ) {
+        statusTone = "blue";
+        metaText = `${f.year} · 正在存 115`;
+      }
+      return {
+        key: f.key,
+        title: f.title,
+        searchQuery: f.searchQuery,
+        year: f.year,
+        metaText,
+        statusTone,
+        poster: f.poster,
+        paletteKey: f.paletteKey,
+        isTv: true,
+      };
+    });
   }
 
   function currentDeckItems() {
-    return activeDeckKey() === "mine" ? buildMineDeck() : buildFeaturedDeck();
+    const k = activeDeckKey();
+    if (k === "mine") return buildMineDeck();
+    if (k === "tv") return buildTvDeck();
+    return buildFeaturedDeck();
   }
 
   function wrapIndex(idx, len) {
@@ -1649,16 +1773,25 @@
       }
     }
 
-    const isFeatured = activeDeckKey() === "featured";
-    tabFeatured.classList.toggle("active", isFeatured);
-    tabFeatured.setAttribute("aria-selected", String(isFeatured));
-    tabMine.classList.toggle("active", !isFeatured);
-    tabMine.setAttribute("aria-selected", String(!isFeatured));
+    const curDeck = activeDeckKey();
+    tabFeatured.classList.toggle("active", curDeck === "featured");
+    tabFeatured.setAttribute("aria-selected", String(curDeck === "featured"));
+    if (tabTv) {
+      tabTv.classList.toggle("active", curDeck === "tv");
+      tabTv.setAttribute("aria-selected", String(curDeck === "tv"));
+    }
+    tabMine.classList.toggle("active", curDeck === "mine");
+    tabMine.setAttribute("aria-selected", String(curDeck === "mine"));
   }
 
   function computeHeroSubtitle() {
     const d = state.data;
     if (!d) return "";
+    if (activeDeckKey() === "tv") {
+      return d.preload_enabled
+        ? "4K 剧集整季合集 · 点海报搜全季片源，一键「♥ 电视预载」免等待秒播"
+        : "4K 剧集整季合集 · 点任意海报即刻检索全季 4K / 杜比视界片源";
+    }
     if (activeDeckKey() === "mine") {
       const wl = d.watchlist || [];
       const wlCount = wl.length;
@@ -2665,6 +2798,10 @@
           secondaryBtn = `<button type="button" class="text-link" data-action="open-magnet" data-rid="${esc(it.id)}"${magAttr}>下载器打开 ›</button>`;
         }
 
+        const preloadBtn = state.data?.preload_enabled
+          ? `<button type="button" class="ghost btn-sm" data-action="preload-tv" data-rid="${esc(it.id)}" title="加入家庭服务器 4K 预载收藏（受每日/每周宽带限额保护，就绪后电视秒播）">♥ 电视预载</button>`
+          : "";
+
         const displayTitle = formatSearchDisplayTitle(it);
         return `
           <li class="row-item" data-row-rid="${esc(it.id)}">
@@ -2672,7 +2809,7 @@
               <div class="row-title">${esc(displayTitle)}</div>
               <div class="row-sub">${badges.join("")}</div>
             </div>
-            <div class="row-actions">${primaryBtn}${secondaryBtn}</div>
+            <div class="row-actions">${preloadBtn}${primaryBtn}${secondaryBtn}</div>
           </li>
         `;
       })
@@ -2696,7 +2833,10 @@
 
     const onlinePlayUrl = buildHostSearchUrl(state.query);
     const onlinePlayBtn = onlinePlayUrl
-      ? `<a class="ghost btn-sm" href="${esc(onlinePlayUrl)}" style="text-decoration:none;margin-right:8px;">▶ 在线即播</a>`
+      ? `<a class="ghost btn-sm" href="${esc(onlinePlayUrl)}" style="text-decoration:none;margin-right:6px;">▶ 在线即播</a>`
+      : "";
+    const favWholeBtn = state.data?.preload_enabled
+      ? `<button type="button" class="primary btn-sm" data-action="preload-fav-query" data-title="${esc(state.query)}" style="margin-right:8px;">♥ 收藏预载最优 4K</button>`
       : "";
 
     return `
@@ -2707,7 +2847,7 @@
           <span class="drawer-sub num">共 ${filtered.length} 条可用源</span>
         </div>
         <div class="drawer-head-right">
-          ${onlinePlayBtn}
+          ${favWholeBtn}${onlinePlayBtn}
           <div class="segmented compact" role="tablist" aria-label="画质筛选">
             <button type="button" class="${state.filterRes === "all" ? "active" : ""}" data-action="filter-res" data-res="all">全部</button>
             <button type="button" class="${state.filterRes === "2160" ? "active" : ""}" data-action="filter-res" data-res="2160">4K</button>
@@ -4436,6 +4576,51 @@ volumes:
         if (state.drawerMode === "search") {
           drawerContent.innerHTML = renderSearchDrawerHtml(true);
           prewarmVisibleSearchMagnets(state.searchSeq);
+        }
+      } else if (action === "preload-tv") {
+        const rid = btn.dataset.rid;
+        if (!rid || btn.disabled) return;
+        btn.disabled = true;
+        const orig = btn.textContent;
+        btn.textContent = "加入中…";
+        try {
+          await api("/api/cue/preload/favorite", {
+            method: "POST",
+            body: {
+              resource_id: rid,
+              title: state.query || "",
+              is_tv: activeDeckKey() === "tv" || /第.+季|S\d{2}|全\d+集/i.test(state.query || ""),
+              favorite: true,
+            },
+          });
+          btn.textContent = "♥ 已入预载";
+          showToast("已加入电视 4K 预载收藏（按每日/每周宽带限额自动下载，完成后电视直接秒播）");
+        } catch (err) {
+          btn.disabled = false;
+          btn.textContent = orig;
+          showToast(sanitizeUserErrorMessage(err, "加入预载队列失败"));
+        }
+      } else if (action === "preload-fav-query") {
+        const title = (btn.dataset.title || state.query || "").trim();
+        if (!title || btn.disabled) return;
+        btn.disabled = true;
+        const orig = btn.textContent;
+        btn.textContent = "收藏中…";
+        try {
+          await api("/api/cue/preload/favorite", {
+            method: "POST",
+            body: {
+              title,
+              is_tv: activeDeckKey() === "tv" || /第.+季|S\d{2}|全\d+集/i.test(title),
+              favorite: true,
+            },
+          });
+          btn.textContent = "♥ 已收藏预载";
+          showToast(`《${title}》已加入 4K 预载收藏，后台将在宽带限额内自动下载就绪`);
+        } catch (err) {
+          btn.disabled = false;
+          btn.textContent = orig;
+          showToast(sanitizeUserErrorMessage(err, "收藏预载失败"));
         }
       } else if (action === "save-115") {
         const rid = btn.dataset.rid;

@@ -1,0 +1,27 @@
+services:
+  cue-preloader:
+    build:
+      context: .
+      dockerfile: Dockerfile.preloader
+    image: cue-preloader:local
+    container_name: cue-preloader
+    init: true
+    restart: unless-stopped
+    user: "${PRELOAD_UID_GID:-1000:1000}"
+    ports:
+      - "0.0.0.0:8768:8768"
+    environment:
+      - TZ=America/Chicago
+      - HOME=/tmp
+      - CUE_PRELOAD_DATA=/preload
+      - CUE_PRELOAD_TOKEN=${CUE_PRELOAD_TOKEN}
+      - CUE_MEDIA_SECRET=${CUE_MEDIA_SECRET}
+    volumes:
+      - /data/cue-preload:/preload
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"

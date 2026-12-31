@@ -1,0 +1,13 @@
+FROM python:3.13-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 CUE_PRELOAD_DATA=/preload TZ=America/Chicago
+RUN apt-get update && apt-get install -y --no-install-recommends aria2 ffmpeg ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY requirements.lock ./
+RUN pip install --no-cache-dir -r requirements.lock
+COPY pyproject.toml ./
+COPY cinebridge ./cinebridge
+RUN chmod -R a+rX /app/cinebridge && pip install --no-cache-dir --no-deps . && mkdir -p /preload
+VOLUME /preload
+EXPOSE 8768
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8768/healthz', timeout=3)"
+CMD ["python", "-m", "cinebridge.preloader"]
