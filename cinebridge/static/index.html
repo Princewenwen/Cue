@@ -6,8 +6,8 @@
     <meta name="theme-color" content="#16100b" />
     <title>Cue · 想看电影？Cue 一下就好</title>
     <meta name="application-name" content="Cue" />
-    <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/static/style.css?v=2.1.0" />
+    <link rel="icon" href="./static/icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./static/style.css?v=2.1.0" />
   </head>
   <body>
     <canvas id="ambient-canvas" class="ambient-canvas" aria-hidden="true"></canvas>
@@ -24,6 +24,7 @@
         </a>
 
         <div class="topbar-actions">
+          <a href="/" class="top-link" id="host-home-link" style="text-decoration:none;" hidden>← 在线点播</a>
           <button type="button" class="top-status" id="mode-pill" hidden>
             <span class="status-dot" id="mode-dot" aria-hidden="true"></span>
             <span id="mode-label">纯复制磁力</span>
@@ -126,6 +127,6 @@
     </div>
 
     <div id="announcer" class="sr-only" aria-live="polite"></div>
-    <script src="/static/app.js?v=2.1.0" defer></script>
+    <script src="./static/app.js?v=2.1.0" defer></script>
   </body>
 </html>

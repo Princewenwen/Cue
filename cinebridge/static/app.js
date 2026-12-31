@@ -23,6 +23,7 @@
   const tasksPillLabel = $("#tasks-pill-label");
   const syncDoubanTopBtn = $("#sync-douban-top");
   const openSettingsBtn = $("#open-settings");
+  const hostHomeLink = $("#host-home-link");
   const brandLink = $("#brand-link");
   const toastEl = $("#toast");
   const toastText = $("#toast-text");
@@ -30,6 +31,32 @@
   const toastClose = $("#toast-close");
   const announcer = $("#announcer");
   const ambientCanvas = $("#ambient-canvas");
+
+  const BASE_PREFIX = String(window.location?.pathname || "")
+    .replace(/\/index\.html$/, "")
+    .replace(/\/+$/, "");
+
+  function withBase(p) {
+    if (!p || typeof p !== "string") return p;
+    if (!BASE_PREFIX || !p.startsWith("/") || p.startsWith("//") || p.startsWith(`${BASE_PREFIX}/`)) {
+      return p;
+    }
+    return `${BASE_PREFIX}${p}`;
+  }
+
+  function resolveHostHomeUrl() {
+    const fromState = String(state.data?.host_home_url || "").trim();
+    if (fromState) return fromState;
+    return BASE_PREFIX ? "/" : "";
+  }
+
+  function buildHostSearchUrl(title) {
+    const home = resolveHostHomeUrl();
+    const q = String(title || "").trim();
+    if (!home || !q) return "";
+    const sep = home.includes("?") ? "&" : "?";
+    return `${home}${sep}s=${encodeURIComponent(q)}`;
+  }
 
   /* ---------- 精确三次贝塞尔缓动求解器（打造电影级“慢-快-慢”节奏） ---------- */
 
@@ -1036,7 +1063,7 @@
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(options.body);
     }
-    const res = await fetch(path, init);
+    const res = await fetch(withBase(path), init);
     const text = await res.text();
     let payload = null;
     try {
@@ -1536,6 +1563,16 @@
     document.body.classList.toggle("is-demo", Boolean(d.demo_mode));
     dockWrap.hidden = !isHome;
 
+    if (hostHomeLink) {
+      const homeUrl = resolveHostHomeUrl();
+      if (homeUrl) {
+        hostHomeLink.href = homeUrl;
+        hostHomeLink.hidden = false;
+      } else {
+        hostHomeLink.hidden = true;
+      }
+    }
+
     if (state.view === "setup") {
       modePill.hidden = true;
     } else if (d.demo_mode) {
@@ -1677,7 +1714,7 @@
           : "";
 
     el.innerHTML = `
-      <img class="cf-poster" src="${esc(item.poster)}" alt="${esc(item.title)}" decoding="async" />
+      <img class="cf-poster" src="${esc(withBase(item.poster))}" alt="${esc(item.title)}" decoding="async" />
       <div class="cf-scrim" aria-hidden="true"></div>
       <div class="cf-overlay-text">
         <h2 class="cf-card-title ${sizeClass}">${esc(item.title)}</h2>
@@ -1714,7 +1751,7 @@
     if (entry.itemKey !== item.key) {
       entry.itemKey = item.key;
       entry.el.dataset.key = item.key;
-      entry.img.src = item.poster;
+      entry.img.src = withBase(item.poster);
       entry.img.alt = item.title;
     }
     entry.el.setAttribute("aria-label", `${item.title}，${item.metaText}`);
@@ -2007,7 +2044,7 @@
       state.prefetchedPosters.add(poster);
       const img = new Image();
       img.decoding = "async";
-      img.src = poster;
+      img.src = withBase(poster);
     }
   }
 
@@ -2657,6 +2694,11 @@
       }
     }
 
+    const onlinePlayUrl = buildHostSearchUrl(state.query);
+    const onlinePlayBtn = onlinePlayUrl
+      ? `<a class="ghost btn-sm" href="${esc(onlinePlayUrl)}" style="text-decoration:none;margin-right:8px;">▶ 在线即播</a>`
+      : "";
+
     return `
       <div class="drawer-head">
         <div class="drawer-head-left">
@@ -2665,6 +2707,7 @@
           <span class="drawer-sub num">共 ${filtered.length} 条可用源</span>
         </div>
         <div class="drawer-head-right">
+          ${onlinePlayBtn}
           <div class="segmented compact" role="tablist" aria-label="画质筛选">
             <button type="button" class="${state.filterRes === "all" ? "active" : ""}" data-action="filter-res" data-res="all">全部</button>
             <button type="button" class="${state.filterRes === "2160" ? "active" : ""}" data-action="filter-res" data-res="2160">4K</button>
@@ -2729,6 +2772,11 @@
           watchBtn = `<button type="button" class="ghost btn-sm" data-action="watch-item" data-wid="${esc(w.id)}">开启追更</button>`;
         }
 
+        const onlineRowUrl = buildHostSearchUrl(clean);
+        const onlineRowLink = onlineRowUrl
+          ? `<a class="text-link" href="${esc(onlineRowUrl)}" style="text-decoration:none;">在线播</a>`
+          : "";
+
         return `
           <li class="row-item">
             <div class="row-main">
@@ -2736,6 +2784,7 @@
               <div class="row-sub">${badge}${w.year ? `<span class="num">${esc(w.year)}</span>` : ""}</div>
             </div>
             <div class="row-actions">
+              ${onlineRowLink}
               <button type="button" class="text-link muted" data-action="focus-on-stage" data-key="wl-${esc(w.id)}" data-wl-id="${esc(w.id)}" data-clean="${esc(clean.toLowerCase())}">舞台定位</button>
               ${watchBtn}
               ${extraBtn}
@@ -3046,7 +3095,7 @@
     return `
       <div class="qr-panel">
         <div class="qr-frame">
-          <img class="qr-img" src="${esc(q.image_url)}" alt="115 登录二维码" loading="lazy" decoding="async" />
+          <img class="qr-img" src="${esc(withBase(q.image_url))}" alt="115 登录二维码" loading="lazy" decoding="async" />
           ${expiredOverlay}
         </div>
         <div class="qr-info">
@@ -3248,19 +3297,24 @@
   }
 
   function resolveLanBaseUrl(d) {
+    const subPath = String(window.location?.pathname || "")
+      .replace(/\/index\.html$/, "")
+      .replace(/\/+$/, "");
     if (!isLoopbackHost(window.location.hostname)) {
       const curOrigin = String(window.location.origin || "").trim().replace(/\/+$/, "");
-      if (curOrigin && /^https?:\/\//i.test(curOrigin)) return curOrigin;
+      if (curOrigin && /^https?:\/\//i.test(curOrigin)) return `${curOrigin}${subPath}`;
     }
     const fromApi = String(d?.lan_url || "").trim().replace(/\/+$/, "");
-    if (fromApi && /^https?:\/\//i.test(fromApi)) return fromApi;
+    if (fromApi && /^https?:\/\//i.test(fromApi)) return `${fromApi}${subPath}`;
     return "";
   }
 
   function resolveLanShortcutUrl(d) {
     const base = resolveLanBaseUrl(d);
     if (!base) return "";
-    return base.endsWith("/api/cue/shortcut") ? base : `${base}/api/cue/shortcut`;
+    const ep = base.endsWith("/api/cue/shortcut") ? base : `${base}/api/cue/shortcut`;
+    const sk = String(d?.shortcut_key || "").trim();
+    return sk ? `${ep}?key=${encodeURIComponent(sk)}` : ep;
   }
 
   function snapshotSettingsFormDrafts() {
@@ -3610,7 +3664,7 @@ volumes:
           <p class="step-desc" style="margin-top:0;">在同一个 Wi-Fi 下安装快捷指令并粘贴下方接口地址（<strong>切勿填 <code>127.0.0.1</code> 或 <code>localhost</code></strong>）；刷到电影画面按一下侧键即可自动识屏入库。</p>
           ${lanRowHtml}
           <div class="btn-row">
-            <a class="secondary btn-sm" href="/api/cue/shortcut.shortcut" download="Cue.shortcut" style="text-decoration:none;">下载 iPhone 识屏快捷指令</a>
+            <a class="secondary btn-sm" href="${esc(withBase("/api/cue/shortcut.shortcut"))}" download="Cue.shortcut" style="text-decoration:none;">下载 iPhone 识屏快捷指令</a>
           </div>
         </section>
         `;
@@ -5027,6 +5081,14 @@ volumes:
   async function boot() {
     try {
       await loadState({ silent: false });
+      const initQ = String(new URLSearchParams(window.location.search).get("q") || "").trim();
+      if (initQ && state.view === "home") {
+        if (searchInput) {
+          searchInput.value = initQ;
+          syncSearchInputDecor();
+        }
+        runSearch(initQ);
+      }
     } catch (err) {
       dockWrap.hidden = true;
       contentEl.innerHTML = `

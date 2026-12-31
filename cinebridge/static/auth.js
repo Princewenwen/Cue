@@ -30,7 +30,11 @@
     const origText = btn.textContent;
     btn.textContent = "验证中…";
     try {
-      const res = await fetch("/api/auth/login", {
+      const basePrefix = String(window.location.pathname || "")
+        .replace(/\/index\.html$/, "")
+        .replace(/\/+$/, "");
+      const loginUrl = basePrefix ? `${basePrefix}/api/auth/login` : "/api/auth/login";
+      const res = await fetch(loginUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -45,7 +49,7 @@
         payload = null;
       }
       if (res.ok && payload && payload.ok) {
-        window.location.replace("/");
+        window.location.replace(basePrefix ? `${basePrefix}/` : "/");
         return;
       }
       showError((payload && payload.detail) || "访问密码不正确");

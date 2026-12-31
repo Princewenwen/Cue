@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import hmac
 import os
 import posixpath
@@ -238,7 +239,7 @@ def _render_external_blocked_html() -> str:
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
     <title>Cue · 外网访问已受保护</title>
-    <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
+    <link rel="icon" href="./static/icon.svg" type="image/svg+xml" />
     <style>{_GATE_BASE_CSS}</style>
   </head>
   <body>
@@ -259,7 +260,7 @@ def _render_external_login_html() -> str:
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
     <title>Cue · 外网访问验证</title>
-    <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
+    <link rel="icon" href="./static/icon.svg" type="image/svg+xml" />
     <style>{_GATE_BASE_CSS}</style>
   </head>
   <body>
@@ -267,7 +268,7 @@ def _render_external_login_html() -> str:
       {_BRAND_SVG}
       <h1>输入个人访问密码</h1>
       <p>当前正通过外部网络访问你的私有 Cue 实例，验证密码后将在本设备保持 30 天登录。</p>
-      <form id="cue-unlock-form" action="/api/auth/login" method="post">
+      <form id="cue-unlock-form" action="./api/auth/login" method="post">
         <input
           id="cue-password"
           type="password"
@@ -282,7 +283,7 @@ def _render_external_login_html() -> str:
         <button id="cue-unlock-btn" type="submit">解锁进入</button>
       </form>
     </main>
-    <script src="/static/auth.js" defer></script>
+    <script src="./static/auth.js" defer></script>
   </body>
 </html>"""
 
@@ -639,6 +640,71 @@ def create_app(
         raw_cookie = (request.cookies.get(REMOTE_COOKIE_NAME) or "").strip()
         return bool(raw_cookie) and store.verify_remote_session(raw_cookie)
 
+    shared_pw = (os.environ.get("CUE_SHARED_PASSWORD") or "").strip()
+    ltv_proxy_secret = (os.environ.get("CUE_LTV_PROXY_SECRET") or "").strip()
+    internal_token = (os.environ.get("CUE_INTERNAL_TOKEN") or "").strip()
+    host_home_url = (os.environ.get("CUE_HOST_HOME_URL") or "").strip()
+
+    def _compute_shortcut_key() -> str:
+        if is_demo or not store.token:
+            return ""
+        return hmac.new(
+            store.token.encode("utf-8"), b"cue-shortcut-key-v1", hashlib.sha256
+        ).hexdigest()[:24]
+
+    def _has_valid_internal_token(request: Request) -> bool:
+        if is_demo or not internal_token:
+            return False
+        cand = (request.headers.get("x-cue-internal-token") or "").strip()
+        if not cand:
+            return False
+        return hmac.compare_digest(cand.encode("utf-8"), internal_token.encode("utf-8"))
+
+    def _has_valid_ltv_session(request: Request) -> bool:
+        if is_demo or (not shared_pw and not ltv_proxy_secret):
+            return False
+        raw_tok = (request.cookies.get("ltv_session") or "").strip()
+        if not raw_tok:
+            return False
+        dot = raw_tok.rfind(".")
+        if dot <= 0:
+            return False
+        payload = raw_tok[:dot]
+        sig = raw_tok[dot + 1 :]
+        secret = ltv_proxy_secret or hashlib.sha256(
+            f"{shared_pw}:libretv::session-salt".encode("utf-8")
+        ).hexdigest()
+        expected = hmac.new(
+            secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(sig.encode("utf-8"), expected.encode("utf-8")):
+            return False
+        try:
+            expires_ms = int(payload)
+        except ValueError:
+            return False
+        return (time.time() * 1000.0) < expires_ms
+
+    def _effective_has_remote_password() -> bool:
+        return store.has_remote_password() or bool(shared_pw)
+
+    def _effective_check_password(cand: str, allow_shortcut_key: bool = False) -> bool:
+        val = (cand or "").strip()
+        if not val or len(val) > 256:
+            return False
+        if store.has_remote_password() and store.check_remote_password(val):
+            return True
+        if shared_pw:
+            a = hashlib.sha256(val.encode("utf-8")).digest()
+            b = hashlib.sha256(shared_pw.encode("utf-8")).digest()
+            if hmac.compare_digest(a, b):
+                return True
+        if allow_shortcut_key:
+            sk = _compute_shortcut_key()
+            if sk and hmac.compare_digest(val.encode("utf-8"), sk.encode("utf-8")):
+                return True
+        return False
+
     def _extract_shortcut_password(request: Request) -> str:
         q_key = (request.query_params.get("key") or "").strip()
         if q_key:
@@ -746,8 +812,10 @@ def create_app(
                 and req_path not in ("/healthz", "/api/auth/login", "/api/auth/logout", "/static/auth.js", "/static/icon.svg")
                 and is_external_request(request)
                 and not _has_valid_admin_token(request)
+                and not _has_valid_internal_token(request)
+                and not _has_valid_ltv_session(request)
             ):
-                if not store.has_remote_password():
+                if not _effective_has_remote_password():
                     if req_path.startswith("/api/"):
                         response = JSONResponse(
                             {
@@ -770,7 +838,7 @@ def create_app(
                                     {"detail": "密码错误次数过多，请 1 分钟后再试"},
                                     status_code=429,
                                 )
-                            elif store.check_remote_password(cand_pw):
+                            elif _effective_check_password(cand_pw, allow_shortcut_key=True):
                                 _auth_clear_failures(ip_key)
                                 authed_via_shortcut_key = True
                             else:
@@ -835,7 +903,7 @@ def create_app(
     @app.post("/api/auth/login")
     def auth_login(body: AuthLoginBody, request: Request):
         _guard_demo()
-        if not store.has_remote_password():
+        if not _effective_has_remote_password():
             return JSONResponse(
                 {
                     "detail": "外网访问未开启，请先在局域网设置页设置个人访问密码",
@@ -847,7 +915,7 @@ def create_app(
         ip_key = _auth_client_key(request)
         if _auth_is_locked(ip_key):
             return JSONResponse({"detail": "密码错误次数过多，请 1 分钟后再试"}, status_code=429)
-        if not store.check_remote_password(body.password):
+        if not _effective_check_password(body.password):
             _auth_record_failure(ip_key)
             return JSONResponse({"detail": "访问密码不正确"}, status_code=401)
         _auth_clear_failures(ip_key)
@@ -1316,12 +1384,16 @@ def create_app(
             row["poster"] = f"/api/posters/{row['subject_id']}" if cover else None
             wl.append(row)
         has_source = bool(sources) or bool(engine.default_gateway)
+        eff_remote_pw = _effective_has_remote_password()
         return {
             "version": __version__,
             "demo_mode": False,
             "shortcut_available": has_shortcut,
             "lan_url": _compute_lan_url(request),
-            "remote_password_enabled": store.has_remote_password(),
+            "shortcut_key": _compute_shortcut_key() if (_is_external and eff_remote_pw) else "",
+            "host_home_url": host_home_url,
+            "sso_authenticated": _has_valid_ltv_session(request) if request is not None else False,
+            "remote_password_enabled": eff_remote_pw,
             "is_external_request": _is_external,
             "mode": mode or ("115" if drive else "magnet"),
             "setup_done": setup_done,
@@ -1340,8 +1412,13 @@ def create_app(
     def cue_remote_access(body: RemoteAccessBody, request: Request):
         _guard_demo()
         _is_external = is_external_request(request)
-        has_pw = store.has_remote_password()
-        if _is_external and not _has_valid_admin_token(request):
+        has_pw = _effective_has_remote_password()
+        if (
+            _is_external
+            and not _has_valid_admin_token(request)
+            and not _has_valid_internal_token(request)
+            and not _has_valid_ltv_session(request)
+        ):
             if not has_pw:
                 return JSONResponse(
                     {"detail": "首次开启外网访问密码仅限在家庭局域网或本机操作"},
