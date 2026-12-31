@@ -185,11 +185,12 @@ def rank_streamable_candidates(
         r_year = r.get("year")
         exact_year = int(bool(year and r_year and int(r_year) == int(year)))
         not_single = int(not _is_single_episode(name)) if is_tv else 1
-        # Sweet-spot 12GB-48GB 4K encodes typically have highest peer counts & ideal 2.5-3.5 MB/s bitrate
-        sweet_size = 2 if (8 * 1024**3 <= sz <= 48 * 1024**3) else (1 if sz > 0 else 0)
+        not_remux = int(not bool(re.search(r"\bremux\b", name, re.I)))
+        # Sweet-spot 12GB-48GB non-REMUX 4K encodes have highest peer counts & ideal 2.5-4.0 MB/s bitrate
+        sweet_size = 2 if (not_remux and 8 * 1024**3 <= sz <= 48 * 1024**3) else (1 if (0 < sz <= 52 * 1024**3) else 0)
         has_hdr = int(bool(re.search(r"(?i)杜比视界|dolby\s*vision|\bdovi\b|\bdv\b|hdr", name)))
         has_sub = int(bool(re.search(r"中字|中文字幕|简繁|双语|国英|国粤|特效", name)))
-        return (not_single, res >= 2160, exact_year, sweet_size, res, has_sub + has_hdr, -abs(sz - 28 * 1024**3))
+        return (not_single, res >= 2160, exact_year, sweet_size, not_remux, res, has_sub + has_hdr, -abs(sz - 28 * 1024**3))
 
     ranked = sorted(working, key=_score, reverse=True)
     deduped: list[dict] = []
@@ -1772,15 +1773,26 @@ class PreloadManager:
                         _i, c, _d, h = entry
                         try:
                             if not h.is_valid():
-                                return (-1, 0, 0, 0)
+                                return (-1, 0, 0, 0, 0)
                             st = h.status()
                         except Exception:
-                            return (-1, 0, 0, 0)
+                            return (-1, 0, 0, 0, 0)
                         has_meta = int(bool(st.has_metadata))
                         is_4k = int(int(c.get("resolution") or 0) >= 2160)
-                        score_bytes = int(st.total_wanted_done or 0) + int(st.download_rate or 0) * 3
+                        rate = int(st.download_rate or 0)
+                        c_bytes = int(c.get("total_bytes") or 0)
+                        if has_meta and c_bytes <= 0:
+                            try:
+                                tf = h.torrent_file()
+                                if tf is not None:
+                                    c_bytes = int(tf.total_size())
+                            except Exception:
+                                pass
+                        # Avoid locking onto a giant >55GB REMUX unless it actually sustains >= 4 MB/s
+                        viable_size = 1 if (c_bytes <= 0 or c_bytes <= 55 * 1024**3 or rate >= 4_000_000) else 0
+                        score_bytes = int(st.total_wanted_done or 0) + rate * 3
                         swarm = int(st.num_seeds or 0) * 15 + int(st.num_peers or 0) * 4 + min(30, int(st.list_peers or 0))
-                        return (has_meta, is_4k if (has_meta or swarm > 0) else 0, score_bytes, swarm)
+                        return (has_meta, is_4k if (has_meta or swarm > 0) else 0, viable_size, score_bytes, swarm)
 
                     valid_racers.sort(key=_racer_rank, reverse=True)
                     winner_idx = valid_racers[0][0]

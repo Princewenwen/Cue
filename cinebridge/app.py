@@ -1898,6 +1898,7 @@ def create_app(
     def api_cue_preload_favorite(body: PreloadFavoriteProxyBody):
         _guard_demo()
         from concurrent.futures import ThreadPoolExecutor
+        from .connectors import _extract_resolution, _extract_size_bytes
         from .preloader import rank_streamable_candidates
 
         payload = body.model_dump()
@@ -1910,32 +1911,36 @@ def create_app(
                 rid_list.append(rs)
 
         cand_objs: list[dict] = []
-        for rid in rid_list[:6]:
+        for rid in rid_list[:8]:
             res_item = store.resource(rid)
             if res_item:
                 cand_objs.append(res_item)
 
         # If user clicked a specific single release ("边下边看此版", switch_release=True), use ONLY that release;
-        # otherwise gather top 5 genuine streamable candidates for concurrent swarm racing!
+        # otherwise rank & supplement top 5 streamable 4K releases (preferring sweet-spot 12-48GB non-REMUX encodes)
         search_title = (body.title or (cand_objs[0].get("title") if cand_objs else "") or "").strip()
-        if not body.switch_release and search_title and len(cand_objs) < 4 and not body.magnet.strip():
-            try:
-                sr = engine.search(search_title)
+        if not body.switch_release and not body.magnet.strip():
+            pool_items = list(cand_objs)
+            if search_title and len(pool_items) < 6:
+                try:
+                    sr = engine.search(search_title)
+                    seen_ids = {c.get("id") for c in pool_items if c.get("id")}
+                    for it in sr.get("items") or []:
+                        if it.get("id") not in seen_ids:
+                            pool_items.append(it)
+                            seen_ids.add(it.get("id"))
+                except Exception:
+                    pass
+            if pool_items and search_title:
                 ranked = rank_streamable_candidates(
                     search_title,
                     body.year,
-                    sr.get("items") or [],
+                    pool_items,
                     is_tv=body.is_tv,
                     limit=5,
                 )
-                existing_ids = {c.get("id") for c in cand_objs if c.get("id")}
-                for rc in ranked:
-                    if rc.get("id") not in existing_ids:
-                        cand_objs.append(rc)
-                    if len(cand_objs) >= 5:
-                        break
-            except Exception:
-                pass
+                if ranked:
+                    cand_objs = ranked
 
         if rid_list and not cand_objs and not body.magnet.strip():
             raise ValueError("片源记录已过期，请重新搜索后再试")
@@ -1946,8 +1951,8 @@ def create_app(
                 return {
                     "magnet": mag,
                     "release_name": res_item.get("name") or search_title,
-                    "resolution": int(res_item.get("resolution") or 2160),
-                    "total_bytes": int(res_item.get("size") or 0),
+                    "resolution": _extract_resolution(res_item) or int(res_item.get("resolution") or 2160),
+                    "total_bytes": _extract_size_bytes(res_item) or int(res_item.get("size") or 0),
                     "year": res_item.get("year"),
                     "title": res_item.get("title") or search_title,
                 }

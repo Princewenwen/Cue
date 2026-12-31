@@ -3141,7 +3141,7 @@
     return groups.slice(0, 18);
   }
 
-  function pickTopStreamableCandidates(deduped, maxCount = 5) {
+  function pickTopStreamableCandidates(deduped, maxCount = 6) {
     const queryLooksTv = activeDeckKey() === "tv" || /第.+季|S\d{1,2}|全\d+集/i.test(String(state.query || ""));
     const eligible = [];
     for (const it of deduped) {
@@ -3153,15 +3153,41 @@
       if (sz > 88 * 1024 ** 3) continue;
       eligible.push(it);
     }
-    const fourK = eligible.filter((it) => effectiveResolution(it) >= 2160);
-    const hd = eligible.filter((it) => effectiveResolution(it) < 2160);
-    return [...fourK, ...hd].slice(0, maxCount);
+    // 边下边看优选排序：12GB~48GB 非 REMUX 4K 压制版做种人数最多、码率（2.5~4MB/s）最适配零缓冲直出；
+    // 70GB~88GB REMUX 原盘码率高达 8~10MB/s 且公网做种极少，排在压制版之后作为备选（仍可在下方折叠列表手动选用）
+    const streamSuitabilityTier = (it) => {
+      const sz = parseSizeBytes(it);
+      const isRemux = /\bremux\b/i.test(String(it.name || ""));
+      if (!isRemux && sz >= 8 * 1024 ** 3 && sz <= 48 * 1024 ** 3) return 2;
+      if (sz > 0 && sz <= 52 * 1024 ** 3) return 1;
+      return 0;
+    };
+    eligible.sort((a, b) => {
+      const relDiff = computeRelevanceScore(b, state.query) - computeRelevanceScore(a, state.query);
+      if (relDiff !== 0) return relDiff;
+      const resDiff = (effectiveResolution(b) >= 2160 ? 1 : 0) - (effectiveResolution(a) >= 2160 ? 1 : 0);
+      if (resDiff !== 0) return resDiff;
+      const tierDiff = streamSuitabilityTier(b) - streamSuitabilityTier(a);
+      if (tierDiff !== 0) return tierDiff;
+      const effDiff = effectiveResolution(b) - effectiveResolution(a);
+      if (effDiff !== 0) return effDiff;
+      const aBonus =
+        (/杜比视界|dolby\s*vision|\bdovi\b|\bdv\b|hdr/i.test(a.name || "") ? 1 : 0) +
+        (/中文字幕|中字|简繁|双语|特效/i.test(a.name || "") ? 1 : 0);
+      const bBonus =
+        (/杜比视界|dolby\s*vision|\bdovi\b|\bdv\b|hdr/i.test(b.name || "") ? 1 : 0) +
+        (/中文字幕|中字|简繁|双语|特效/i.test(b.name || "") ? 1 : 0);
+      if (bBonus !== aBonus) return bBonus - aBonus;
+      const targetBytes = 28 * 1024 ** 3;
+      return Math.abs(parseSizeBytes(a) - targetBytes) - Math.abs(parseSizeBytes(b) - targetBytes);
+    });
+    return eligible.slice(0, maxCount);
   }
 
   function render4kHeroSectionHtml(deduped) {
     if (!state.data?.preload_enabled) return "";
     const plItem = findPreloadItemByTitle(state.query);
-    const topCands = pickTopStreamableCandidates(deduped, 5);
+    const topCands = pickTopStreamableCandidates(deduped, 6);
     const bestCand = topCands[0] || null;
     const usage = state.preloadData?.usage;
     const settings = state.preloadData?.settings;
