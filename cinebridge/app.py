@@ -708,6 +708,34 @@ def create_app(
             return False
         return hmac.compare_digest(cand.encode("utf-8"), internal_token.encode("utf-8"))
 
+    def _sign_ltv_session_token() -> tuple[str, int]:
+        if is_demo or (not shared_pw and not ltv_proxy_secret):
+            return "", 0
+        ttl_sec = 90 * 24 * 60 * 60
+        expires_ms = int((time.time() + ttl_sec) * 1000)
+        payload = str(expires_ms)
+        secret = ltv_proxy_secret or hashlib.sha256(
+            f"{shared_pw}:libretv::session-salt".encode("utf-8")
+        ).hexdigest()
+        sig = hmac.new(
+            secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        return f"{payload}.{sig}", ttl_sec
+
+    def _set_ltv_session_cookie(response: Response, request: Request) -> None:
+        tok, ttl_sec = _sign_ltv_session_token()
+        if not tok:
+            return
+        response.set_cookie(
+            key="ltv_session",
+            value=tok,
+            max_age=ttl_sec,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+            path="/",
+        )
+
     def _has_valid_ltv_session(request: Request) -> bool:
         if is_demo or (not shared_pw and not ltv_proxy_secret):
             return False
@@ -920,7 +948,7 @@ def create_app(
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         )
         req_p = request.url.path
         if (req_p.startswith("/api/posters/") or req_p.startswith("/static/posters/")) and response.status_code == 200:
@@ -969,12 +997,14 @@ def create_app(
         _auth_clear_failures(ip_key)
         resp = JSONResponse({"ok": True})
         _set_remote_session_cookie(resp, request)
+        _set_ltv_session_cookie(resp, request)
         return resp
 
     @app.post("/api/auth/logout")
     def auth_logout():
         resp = JSONResponse({"ok": True})
         resp.delete_cookie(key=REMOTE_COOKIE_NAME, path="/")
+        resp.delete_cookie(key="ltv_session", path="/")
         return resp
 
     @app.get("/api/overview")
@@ -1058,6 +1088,7 @@ def create_app(
                     adapter.http.close()
 
     @app.get("/api/search")
+    @app.get("/api/cue/search")
     def search(q: str = ""):
         if not 1 <= len(q.strip()) <= 100:
             raise ValueError("请输入 1 至 100 字的关键词")
@@ -1433,7 +1464,7 @@ def create_app(
             wl.append(row)
         has_source = bool(sources) or bool(engine.default_gateway)
         eff_remote_pw = _effective_has_remote_password()
-        return {
+        payload_out = {
             "version": __version__,
             "demo_mode": False,
             "shortcut_available": has_shortcut,
@@ -1441,7 +1472,11 @@ def create_app(
             "shortcut_key": _compute_shortcut_key() if (_is_external and eff_remote_pw) else "",
             "host_home_url": host_home_url,
             "preload_enabled": bool(preload_url),
-            "sso_authenticated": _has_valid_ltv_session(request) if request is not None else False,
+            "sso_authenticated": (
+                _has_valid_ltv_session(request) or _has_valid_remote_cookie(request)
+                if request is not None
+                else False
+            ),
             "remote_password_enabled": eff_remote_pw,
             "is_external_request": _is_external,
             "mode": mode or ("115" if drive else "magnet"),
@@ -1456,6 +1491,16 @@ def create_app(
             "tasks": store.tasks(),
             "worker": {"enabled": worker, "last_tick": engine.last_tick, "message": engine.worker_error},
         }
+        if (
+            request is not None
+            and (shared_pw or ltv_proxy_secret)
+            and not _has_valid_ltv_session(request)
+            and (not _is_external or _has_valid_remote_cookie(request))
+        ):
+            resp = JSONResponse(payload_out)
+            _set_ltv_session_cookie(resp, request)
+            return resp
+        return payload_out
 
     @app.post("/api/cue/remote-access")
     def cue_remote_access(body: RemoteAccessBody, request: Request):

@@ -7,7 +7,7 @@
     <title>Cue · 想看电影？Cue 一下就好</title>
     <meta name="application-name" content="Cue" />
     <link rel="icon" href="./static/icon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="./static/style.css?v=2.1.0" />
+    <link rel="stylesheet" href="./static/style.css?v=2.2.0" />
   </head>
   <body>
     <canvas id="ambient-canvas" class="ambient-canvas" aria-hidden="true"></canvas>
@@ -24,7 +24,15 @@
         </a>
 
         <div class="topbar-actions">
-          <a href="/" class="top-link" id="host-home-link" style="text-decoration:none;" hidden>← 在线点播</a>
+          <button type="button" class="top-status" id="preload-pill" data-action="open-preload" hidden>
+            <span class="status-dot ok" id="preload-dot" aria-hidden="true"></span>
+            <span id="preload-pill-label" class="num">4K 边下边看</span>
+          </button>
+          <button type="button" class="top-status" id="tv-pair-pill" data-action="open-tv-guide" hidden>
+            <span class="status-dot" id="tv-pair-dot" aria-hidden="true"></span>
+            <span id="tv-pair-label">电视推送</span>
+          </button>
+          <a href="/live" class="top-link" id="live-tv-link" style="text-decoration:none;" hidden>直播</a>
           <button type="button" class="top-status" id="mode-pill" hidden>
             <span class="status-dot" id="mode-dot" aria-hidden="true"></span>
             <span id="mode-label">纯复制磁力</span>
@@ -56,7 +64,7 @@
             id="search-input"
             class="dock-search-input"
             type="search"
-            placeholder="输入电影或剧集名字，回车 Cue 一下..."
+            placeholder="搜电影或剧集：在线秒播 + 4K 边下边看..."
             autocomplete="off"
             aria-label="搜索电影或剧集"
           />
@@ -92,13 +100,26 @@
             <button
               type="button"
               role="tab"
+              id="tab-preload"
+              class="dock-link"
+              aria-selected="false"
+              data-action="switch-deck"
+              data-deck="preload"
+              hidden
+            >
+              <span>4K 预载</span>
+              <span class="dock-count num" id="preload-count" hidden>0</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
               id="tab-mine"
               class="dock-link"
               aria-selected="false"
               data-action="switch-deck"
               data-deck="mine"
             >
-              <span>我的片单</span>
+              <span>想看</span>
               <span class="dock-count num" id="mine-count" hidden>0</span>
             </button>
           </div>
@@ -138,6 +159,6 @@
     </div>
 
     <div id="announcer" class="sr-only" aria-live="polite"></div>
-    <script src="./static/app.js?v=2.1.0" defer></script>
+    <script src="./static/app.js?v=2.2.0" defer></script>
   </body>
 </html>

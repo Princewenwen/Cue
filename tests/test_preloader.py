@@ -1,19 +1,28 @@
 import subprocess
 import time
-from pathlib import Path
 
+import libtorrent as lt
 from fastapi.testclient import TestClient
 
 from cinebridge.preloader import (
+    PreloadManager,
     PreloadStore,
     choose_streamable_4k_candidate,
     create_preloader_app,
+    prepare_hls_playlist_text,
     remux_media_to_fmp4_hls,
     sign_hls_access,
 )
 
 MAG_DUNE = "magnet:?xt=urn:btih:e170eb0bf3fe7b8f840cc4a5706aa0d79e1d67d3"
 MAG_3BODY = "magnet:?xt=urn:btih:2222222222222222222222222222222222222222"
+
+
+def test_default_quotas_are_100gb_daily_and_500gb_weekly(tmp_path):
+    store = PreloadStore(tmp_path)
+    st = store.settings()
+    assert st["daily_limit_gb"] == 100.0
+    assert st["weekly_limit_gb"] == 500.0
 
 
 def test_quota_ledger_persists_across_deletions_and_enforces_daily_weekly_caps(tmp_path):
@@ -35,7 +44,6 @@ def test_quota_ledger_persists_across_deletions_and_enforces_daily_weekly_caps(t
     it = store.upsert_item(title="沙丘2", magnet=MAG_DUNE, favorite=False)
     store.remove_item_files_and_row(it["id"], mark_rotated=True)
     assert store.traffic_usage(now_ts=now)["today_bytes"] == u2["today_bytes"]
-    assert "沙丘2" in {x for x in ["沙丘2"] if "沙丘2" in it["title"]}
 
 
 def test_stale_rotation_protects_user_favorites_and_evicts_unwatched_auto_items(tmp_path):
@@ -57,30 +65,46 @@ def test_stale_rotation_protects_user_favorites_and_evicts_unwatched_auto_items(
     assert remaining[0]["status"] == "ready"
 
 
-def test_choose_streamable_4k_filters_raw_bdmv_iso():
+def test_choose_streamable_4k_filters_raw_bdmv_iso_and_supports_35gb_releases():
     cands = [
         {
-            "title": "沙丘2",
-            "name": "沙丘2.Dune.Part.Two.2024.2160p.UHD.BluRay.BDMV.78.6GB",
-            "year": 2024,
+            "title": "星际穿越",
+            "name": "星际穿越.Interstellar.2014.2160p.UHD.BluRay.BDMV.88.6GB",
+            "year": 2014,
             "resolution": 2160,
-            "size": 78 * 1024**3,
+            "size": 88 * 1024**3,
         },
         {
-            "title": "沙丘2",
-            "name": "沙丘2.Dune.Part.Two.2024.2160p.WEB-DL.H265.杜比视界.中字.16.4GB",
-            "year": 2024,
+            "title": "星际穿越",
+            "name": "星际穿越.Interstellar.2014.IMAX.2160p.BluRay.H265.中字.33.5GB",
+            "year": 2014,
             "resolution": 2160,
-            "size": 16 * 1024**3,
+            "size": int(33.5 * 1024**3),
         },
     ]
-    picked = choose_streamable_4k_candidate("沙丘2", 2024, cands)
+    picked = choose_streamable_4k_candidate("星际穿越", 2014, cands)
     assert picked is not None
-    assert "WEB-DL" in picked["name"]
+    assert "33.5GB" in picked["name"]
+
+
+def test_event_hls_playlist_injects_start_offset_zero():
+    event_m3u8 = (
+        "#EXTM3U\n"
+        "#EXT-X-VERSION:7\n"
+        "#EXT-X-TARGETDURATION:4\n"
+        "#EXT-X-MEDIA-SEQUENCE:0\n"
+        "#EXT-X-PLAYLIST-TYPE:EVENT\n"
+        "#EXT-X-MAP:URI=\"init.mp4\"\n"
+        "#EXTINF:4.000000,\n"
+        "seg_00000.m4s\n"
+    )
+    patched = prepare_hls_playlist_text(event_m3u8)
+    assert "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES" in patched
+    # Idempotent
+    assert prepare_hls_playlist_text(patched) == patched
 
 
 def test_fmp4_hls_remux_and_vod_and_signed_lan_streaming(tmp_path):
-    # Synthesize a real 1-second 3840x2160 4K HEVC + AAC MP4 clip via ffmpeg
     sample_mp4 = tmp_path / "sample_4k.mp4"
     subprocess.run(
         [
@@ -121,14 +145,17 @@ def test_fmp4_hls_remux_and_vod_and_signed_lan_streaming(tmp_path):
 
     ep_meta = remux_media_to_fmp4_hls(sample_mp4, store.hls_dir / item["id"] / "0")
     assert ep_meta["height"] == 2160
+    # Verify `streaming` state IS immediately exposed in /api/preload/vod for Watch-While-Downloading!
     store.update_item(
         item["id"],
-        status="ready",
+        status="streaming",
         resolution=2160,
         episode_count=1,
+        buffered_secs=240.0,
+        total_bytes=10 * 1024**3,
+        downloaded_bytes=int(1.5 * 1024**3),
         episodes=[{"index": 0, "name": "第 1 集", "duration_sec": ep_meta["duration_sec"], "height": 2160}],
         storage_bytes=ep_meta["storage_bytes"],
-        ready_at=time.time(),
     )
 
     client = TestClient(app)
@@ -140,19 +167,121 @@ def test_fmp4_hls_remux_and_vod_and_signed_lan_streaming(tmp_path):
     vod_list = vod_res.json()["list"]
     assert len(vod_list) == 1
     assert vod_list[0]["vod_name"] == "庆余年 第二季"
+    assert "4K 边下边看" in vod_list[0]["vod_remarks"]
     assert "__CUE_HLS__/" in vod_list[0]["vod_play_url"]
 
-    # Internal playlist fetch
+    # Internal playlist fetch injects #EXT-X-START:TIME-OFFSET=0,PRECISE=YES and no-store cache
     m3u8_res = client.get(f"/api/preload/hls/{item['id']}/0/index.m3u8", headers=hdrs)
     assert m3u8_res.status_code == 200
     assert "init.mp4" in m3u8_res.text
+    assert "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES" in m3u8_res.text
+    assert m3u8_res.headers.get("cache-control") == "no-store"
 
     # Direct LAN HMAC-signed segment fetch (as Minimal TV ExoPlayer requests)
     exp = int(time.time()) + 3600
     sig = sign_hls_access("lan-hmac-secret", item["id"], 0, exp)
+    m3u8_lan = client.get(f"/hls/{sig}/{exp}/{item['id']}/0/index.m3u8")
+    assert m3u8_lan.status_code == 200
+    assert m3u8_lan.headers.get("cache-control") == "no-store"
+
     seg_ok = client.get(f"/hls/{sig}/{exp}/{item['id']}/0/init.mp4")
     assert seg_ok.status_code == 200
     assert len(seg_ok.content) > 100
 
     # Tampered signature is rejected 403
     assert client.get(f"/hls/bad_sig/{exp}/{item['id']}/0/init.mp4").status_code == 403
+
+
+def test_end_to_end_libtorrent_sequential_watch_while_downloading_pipeline(tmp_path):
+    """Real loopback BitTorrent swarm test: seeder -> PreloadManager sequential download ->
+    piece-aware HTTP 206 Range server -> progressive live ffmpeg EVENT-HLS -> ready transition.
+    """
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    src_mkv = seed_dir / "Interstellar.2014.2160p.mkv"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=darkslateblue:s=1280x720:d=5:r=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo",
+            "-shortest",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "24",
+            "-c:a",
+            "aac",
+            str(src_mkv),
+        ],
+        check=True,
+        timeout=30,
+    )
+
+    fs = lt.file_storage()
+    lt.add_files(fs, str(src_mkv))
+    ct = lt.create_torrent(fs, 16384)
+    lt.set_piece_hashes(ct, str(seed_dir))
+    ti = lt.torrent_info(ct.generate())
+
+    seeder = lt.session(
+        {
+            "listen_interfaces": "127.0.0.1:0",
+            "enable_dht": False,
+            "enable_lsd": False,
+            "enable_upnp": False,
+            "enable_natpmp": False,
+        }
+    )
+    seed_port = seeder.listen_port()
+    seed_atp = lt.add_torrent_params()
+    seed_atp.ti = ti
+    seed_atp.save_path = str(seed_dir)
+    seed_h = seeder.add_torrent(seed_atp)
+
+    magnet = f"{lt.make_magnet_uri(ti)}&x.pe=127.0.0.1:{seed_port}"
+
+    store = PreloadStore(tmp_path / "preload_store")
+    mgr = PreloadManager(
+        store,
+        start_daemons=True,
+        enable_dht=False,
+        listen_interfaces="127.0.0.1:0",
+    )
+    mgr.start()
+    try:
+        item = store.upsert_item(title="星际穿越", year=2014, magnet=magnet, favorite=True)
+        mgr.wake_event.set()
+
+        deadline = time.time() + 25.0
+        final_item = None
+        while time.time() < deadline:
+            cur = store.get_item(item["id"])
+            if cur and cur["status"] == "ready":
+                final_item = cur
+                break
+            time.sleep(0.3)
+
+        assert final_item is not None, f"Pipeline did not reach ready: {store.get_item(item['id'])}"
+        assert final_item["playable"] is True
+        assert final_item["episode_count"] == 1
+        assert final_item["storage_bytes"] > 0
+        # Raw torrent directory is cleaned up after HLS completion (zero duplicate disk waste, zero seeding)
+        assert not (store.raw_dir / item["id"]).exists()
+        m3u8_text = (store.hls_dir / item["id"] / "0" / "index.m3u8").read_text(encoding="utf-8")
+        assert "#EXT-X-ENDLIST" in m3u8_text
+        assert "seg_00000.m4s" in m3u8_text
+    finally:
+        mgr.stop()
+        seeder.remove_torrent(seed_h)

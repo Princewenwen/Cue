@@ -1,9 +1,11 @@
-"""Quota-guarded 4K BitTorrent Preload, Fast fMP4-HLS Remux, and Stale-Rotation Service.
+"""Quota-guarded 4K Sequential Streaming (`边下边看` / Super Read-Ahead) & fMP4-HLS Service.
 
-Runs on the home LAN server (with large SSD storage) to pre-download favorited & curated
-4K movies and TV series within strict daily/weekly broadband byte quotas, remuxing losslessly
-(`-c:v copy`) into fMP4 HLS so the unmodified Minimal TV Android app streams 4K instantaneously
-over local Gigabit LAN (`192.168.1.227`) with zero waiting and zero seeding upload hog.
+Runs on the home LAN server (`192.168.1.227`) to sequentially stream and pre-download
+4K movies and TV series within strict daily/weekly broadband quotas (100 GB/day, 500 GB/week).
+Uses `libtorrent` piece-deadline prioritization + an internal piece-aware HTTP 206 Range server +
+progressive lossless `ffmpeg` (`-c:v copy`) EVENT-HLS fMP4 remuxing so both the unmodified
+Minimal TV Android app and Web browser can start watching 4K within ~15-30 seconds of buffering
+while `libtorrent` downloads ahead (`超前加载`), with zero seeding upload hog.
 """
 
 from __future__ import annotations
@@ -11,18 +13,21 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import hmac
+import http.server
 import json
 import os
 import re
 import secrets
 import shutil
+import socketserver
 import sqlite3
 import subprocess
 import threading
 import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -41,7 +46,16 @@ from .connectors import (
 from .core import normalize_magnet
 from .engine import DEFAULT_PUBLIC_GATEWAY
 
+try:
+    import libtorrent as lt
+except ImportError:  # pragma: no cover
+    lt = None  # type: ignore[assignment]
+
 VIDEO_EXTS = {".mkv", ".mp4", ".m4v", ".ts", ".m2ts", ".mov", ".webm", ".avi"}
+
+HEADER_WARM_BYTES = 16 * 1024 * 1024  # First 16 MB (EBML / tracks / faststart moov + opening frames)
+TAIL_WARM_BYTES = 4 * 1024 * 1024  # Last 4 MB (MKV Cues / MP4 trailing moov)
+READAHEAD_BYTES = 64 * 1024 * 1024  # 64 MB sliding super read-ahead ahead of ffmpeg cursor
 
 CURATED_4K_POOL: list[dict] = [
     {"title": "沙丘2", "year": 2024, "is_tv": False, "rating": "8.2", "douban_id": "35575567", "cover": "https://img9.doubanio.com/view/photo/m_ratio_poster/public/p2905327559.jpg"},
@@ -60,14 +74,15 @@ CURATED_4K_POOL: list[dict] = [
     {"title": "英雄联盟：双城之战 第二季", "year": 2024, "is_tv": True, "rating": "9.1", "douban_id": "35675601", "cover": "https://img3.doubanio.com/view/photo/m_ratio_poster/public/p2914084693.jpg"},
 ]
 
-PUBLIC_TRACKERS = ",".join([
+PUBLIC_TRACKER_LIST = [
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
     "udp://tracker.torrent.eu.org:451/announce",
     "udp://exodus.desync.com:6969/announce",
     "udp://open.demonii.com:1337/announce",
     "http://tracker.opentrackr.org:1337/announce",
-])
+]
+PUBLIC_TRACKERS = ",".join(PUBLIC_TRACKER_LIST)
 
 
 def _local_tz() -> ZoneInfo:
@@ -91,7 +106,9 @@ def sign_hls_access(secret: str, item_id: str, ep_idx: int, exp_ts: int) -> str:
     return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
 
 
-def verify_hls_access(secret: str, sig: str, item_id: str, ep_idx: int, exp_ts: int, now_ts: float | None = None) -> bool:
+def verify_hls_access(
+    secret: str, sig: str, item_id: str, ep_idx: int, exp_ts: int, now_ts: float | None = None
+) -> bool:
     now = now_ts if now_ts is not None else time.time()
     if exp_ts < now or not sig or not secret:
         return False
@@ -104,9 +121,15 @@ def _natural_sort_key(path: Path) -> list:
     return [int(p) if p.isdigit() else p for p in parts]
 
 
-def choose_streamable_4k_candidate(title: str, year: int | None, candidates: list[dict], max_bytes: int = 38 * 1024**3) -> dict | None:
-    """Select best streamable 4K/1080P release, filtering out unplayable raw BDMV/ISO discs and oversized packs."""
+def choose_streamable_4k_candidate(
+    title: str,
+    year: int | None,
+    candidates: list[dict],
+    max_bytes: int = 85 * 1024**3,
+) -> dict | None:
+    """Select best streamable 4K/1080P release, filtering out raw BDMV/ISO discs and oversized packs."""
     streamable = []
+    fast_streamable = []
     for c in candidates:
         name = f"{c.get('name', '')} {c.get('title', '')}"
         if _is_raw_disc(name):
@@ -115,18 +138,89 @@ def choose_streamable_4k_candidate(title: str, year: int | None, candidates: lis
         if sz > max_bytes:
             continue
         streamable.append(c)
-    picked = choose_candidate(title, year, streamable or candidates)
+        # Prefer 8-48 GB WEB-DL / BluRay encodes when 4K is available for fastest initial peering
+        if sz <= 48 * 1024**3:
+            fast_streamable.append(c)
+    fast_4k = [c for c in fast_streamable if (_extract_resolution(c) or 0) >= 2160]
+    pool = fast_4k or streamable or candidates
+    picked = choose_candidate(title, year, pool)
     if picked and _is_raw_disc(f"{picked.get('name', '')} {picked.get('title', '')}"):
         return None
     return picked
 
 
+_EXTINF_RE = re.compile(r"^#EXTINF:([0-9]+(?:\.[0-9]+)?)", re.M)
+
+
+def inspect_hls_playlist(ep_dir: Path) -> dict:
+    """Inspect a progressive or finished fMP4 HLS directory for playable segments and buffered duration."""
+    init_ok = (ep_dir / "init.mp4").is_file() and (ep_dir / "init.mp4").stat().st_size > 64
+    m3u8_path = ep_dir / "index.m3u8"
+    if not m3u8_path.is_file():
+        return {
+            "has_init": init_ok,
+            "seg_count": 0,
+            "buffered_secs": 0.0,
+            "ended": False,
+            "playable": False,
+            "storage_bytes": 0,
+        }
+    try:
+        text = m3u8_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        text = ""
+    durations = [float(m.group(1)) for m in _EXTINF_RE.finditer(text)]
+    seg_lines = [
+        ln.strip()
+        for ln in text.splitlines()
+        if ln.strip() and not ln.strip().startswith("#") and ln.strip().endswith((".m4s", ".ts"))
+    ]
+    seg_count = len(seg_lines)
+    buffered_secs = round(sum(durations), 1)
+    ended = "#EXT-X-ENDLIST" in text
+    try:
+        storage_bytes = sum(
+            f.stat().st_size
+            for f in ep_dir.iterdir()
+            if f.is_file() and not f.name.endswith(".tmp")
+        )
+    except OSError:
+        storage_bytes = 0
+    playable = bool(init_ok and (seg_count >= 2 or (seg_count >= 1 and ended)))
+    return {
+        "has_init": init_ok,
+        "seg_count": seg_count,
+        "buffered_secs": buffered_secs,
+        "ended": ended,
+        "playable": playable,
+        "storage_bytes": storage_bytes,
+    }
+
+
+def prepare_hls_playlist_text(raw_text: str) -> str:
+    """Inject `#EXT-X-START:TIME-OFFSET=0,PRECISE=YES` so EVENT playlists start at 00:00 instead of live edge."""
+    if "#EXT-X-START:" in raw_text or "#EXTM3U" not in raw_text:
+        return raw_text
+    lines = raw_text.splitlines()
+    out: list[str] = []
+    inserted = False
+    for ln in lines:
+        out.append(ln)
+        if not inserted and ln.strip().startswith("#EXT-X-VERSION:"):
+            out.append("#EXT-X-START:TIME-OFFSET=0,PRECISE=YES")
+            inserted = True
+    if not inserted and out:
+        out.insert(1, "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES")
+    trailing = "\n" if raw_text.endswith("\n") else ""
+    return "\n".join(out) + trailing
+
+
 class PreloadStore:
     DEFAULTS = {
-        "daily_limit_gb": "20",
-        "weekly_limit_gb": "80",
-        "max_storage_gb": "100",
-        "max_dl_mbps": "40",
+        "daily_limit_gb": "100",
+        "weekly_limit_gb": "500",
+        "max_storage_gb": "145",
+        "max_dl_mbps": "100",
         "max_ul_kbps": "64",
         "stale_days": "14",
         "auto_preload": "0",
@@ -179,6 +273,9 @@ class PreloadStore:
                     episode_count INTEGER NOT NULL DEFAULT 0,
                     episodes_json TEXT NOT NULL DEFAULT '[]',
                     storage_bytes INTEGER NOT NULL DEFAULT 0,
+                    buffered_secs REAL NOT NULL DEFAULT 0,
+                    peers INTEGER NOT NULL DEFAULT 0,
+                    focus_ep INTEGER NOT NULL DEFAULT 0,
                     error_msg TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
                     ready_at REAL,
@@ -200,6 +297,16 @@ class PreloadStore:
                 );
                 """
             )
+            existing_cols = {
+                r["name"] for r in c.execute("PRAGMA table_info(preload_items)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("buffered_secs", "REAL NOT NULL DEFAULT 0"),
+                ("peers", "INTEGER NOT NULL DEFAULT 0"),
+                ("focus_ep", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in existing_cols:
+                    c.execute(f"ALTER TABLE preload_items ADD COLUMN {col_name} {col_ddl}")
             for k, v in self.DEFAULTS.items():
                 c.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
 
@@ -218,15 +325,11 @@ class PreloadStore:
         }
 
     def save_settings(self, updates: dict) -> dict:
-        cur = self.settings()
         with self._lock, self._conn() as c:
             for k in self.DEFAULTS:
                 if k in updates and updates[k] is not None:
                     val = updates[k]
-                    if isinstance(val, bool):
-                        sval = "1" if val else "0"
-                    else:
-                        sval = str(val)
+                    sval = ("1" if val else "0") if isinstance(val, bool) else str(val)
                     c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", (k, sval))
         return self.settings()
 
@@ -253,7 +356,7 @@ class PreloadStore:
             d_row = c.execute("SELECT bytes_used FROM traffic_daily WHERE day_key = ?", (day_key,)).fetchone()
             w_row = c.execute("SELECT bytes_used FROM traffic_weekly WHERE week_key = ?", (week_key,)).fetchone()
             s_row = c.execute(
-                "SELECT COALESCE(SUM(storage_bytes), 0) AS used FROM preload_items WHERE status = 'ready'"
+                "SELECT COALESCE(SUM(storage_bytes), 0) AS used FROM preload_items WHERE status IN ('ready', 'streaming')"
             ).fetchone()
         today_b = int(d_row["bytes_used"]) if d_row else 0
         week_b = int(w_row["bytes_used"]) if w_row else 0
@@ -283,6 +386,9 @@ class PreloadStore:
         d["is_tv"] = bool(d["is_tv"])
         d["favorite"] = bool(d["favorite"])
         d["force_quota"] = bool(d["force_quota"])
+        d["buffered_secs"] = round(float(d.get("buffered_secs") or 0.0), 1)
+        d["peers"] = int(d.get("peers") or 0)
+        d["focus_ep"] = int(d.get("focus_ep") or 0)
         try:
             d["episodes"] = json.loads(d.pop("episodes_json", "[]") or "[]")
         except Exception:
@@ -295,6 +401,7 @@ class PreloadStore:
             d["progress"] = round(min(99.9, (dl * 100.0) / tot), 1)
         else:
             d["progress"] = 0.0
+        d["playable"] = d["status"] in ("streaming", "ready") and int(d.get("episode_count") or 0) > 0
         return d
 
     def list_items(self, include_rotated: bool = False) -> list[dict]:
@@ -306,7 +413,12 @@ class PreloadStore:
             else:
                 rows = c.execute(
                     "SELECT * FROM preload_items WHERE status != 'rotated' "
-                    "ORDER BY CASE status WHEN 'ready' THEN 0 WHEN 'downloading' THEN 1 WHEN 'remuxing' THEN 2 ELSE 3 END, "
+                    "ORDER BY CASE status "
+                    "WHEN 'streaming' THEN 0 "
+                    "WHEN 'ready' THEN 1 "
+                    "WHEN 'downloading' THEN 2 "
+                    "WHEN 'remuxing' THEN 3 "
+                    "ELSE 4 END, "
                     "favorite DESC, created_at DESC"
                 ).fetchall()
         return [self._row_to_dict(r) for r in rows]
@@ -464,7 +576,7 @@ class PreloadStore:
             shutil.rmtree(self.hls_dir / item_id, ignore_errors=True)
             if mark_rotated:
                 c.execute(
-                    "UPDATE preload_items SET status = 'rotated', storage_bytes = 0, speed_bps = 0 WHERE id = ?",
+                    "UPDATE preload_items SET status = 'rotated', storage_bytes = 0, speed_bps = 0, peers = 0 WHERE id = ?",
                     (item_id,),
                 )
                 c.execute(
@@ -494,28 +606,7 @@ class PreloadStore:
         return evicted
 
 
-class Aria2Client:
-    def __init__(self, rpc_url: str, secret: str):
-        self.rpc_url = rpc_url
-        self.secret = secret
-        self.http = httpx.Client(timeout=6.0, trust_env=False)
-
-    def call(self, method: str, params: list | None = None):
-        full_params = [f"token:{self.secret}", *(params or [])]
-        r = self.http.post(
-            self.rpc_url,
-            json={"jsonrpc": "2.0", "id": "preloader", "method": f"aria2.{method}", "params": full_params},
-        )
-        r.raise_for_status()
-        body = r.json()
-        if "error" in body:
-            raise RuntimeError(body["error"].get("message", "aria2 error"))
-        return body.get("result")
-
-
-def remux_media_to_fmp4_hls(src_file: Path, out_dir: Path) -> dict:
-    """Losslessly copy 4K HEVC/H264 video (`-c:v copy`) into VOD fMP4 HLS segments (`init.mp4` + `seg_*.m4s`)."""
-    out_dir.mkdir(parents=True, exist_ok=True)
+def _probe_media_source(input_target: str, timeout: int = 35) -> dict:
     probe_cmd = [
         "ffprobe",
         "-v",
@@ -524,31 +615,53 @@ def remux_media_to_fmp4_hls(src_file: Path, out_dir: Path) -> dict:
         "json",
         "-show_format",
         "-show_streams",
-        str(src_file),
+        input_target,
     ]
-    probe_raw = subprocess.check_output(probe_cmd, text=True, timeout=30)
+    probe_raw = subprocess.check_output(probe_cmd, text=True, timeout=timeout)
     probe = json.loads(probe_raw or "{}")
     streams = probe.get("streams") or []
     v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
     if not v_stream:
-        raise ValueError(f"未检测到视频轨: {src_file.name}")
+        raise ValueError("未检测到视频轨")
     a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
 
     height = int(v_stream.get("height") or 0)
     width = int(v_stream.get("width") or 0)
     v_codec = str(v_stream.get("codec_name") or "").lower()
+    v_tag = str(v_stream.get("codec_tag_string") or "").lower()
     a_codec = str(a_stream.get("codec_name") or "").lower() if a_stream else ""
     a_channels = int(a_stream.get("channels") or 2) if a_stream else 0
     duration = float((probe.get("format") or {}).get("duration") or 0.0)
+    return {
+        "has_audio": a_stream is not None,
+        "width": width,
+        "height": height or (2160 if width >= 3200 else 1080),
+        "v_codec": v_codec,
+        "v_tag": v_tag,
+        "a_codec": a_codec,
+        "a_channels": a_channels,
+        "duration_sec": round(duration, 1),
+    }
 
-    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src_file), "-map", "0:v:0"]
-    if a_stream:
+
+def _build_fmp4_hls_ffmpeg_cmd(
+    input_target: str,
+    out_dir: Path,
+    meta: dict,
+    *,
+    event_mode: bool = False,
+) -> list[str]:
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    if input_target.startswith("http://"):
+        cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+    cmd += ["-i", input_target, "-map", "0:v:0"]
+    if meta["has_audio"]:
         cmd += ["-map", "0:a:0"]
-    cmd += ["-c:v", "copy"]
-    if v_codec in ("hevc", "h265"):
+    cmd += ["-c:v", "copy", "-strict", "unofficial"]
+    if meta["v_codec"] in ("hevc", "h265") and meta.get("v_tag") not in ("dvh1", "dvhe"):
         cmd += ["-tag:v", "hvc1"]
-    if a_stream:
-        if a_codec == "aac" and a_channels <= 2:
+    if meta["has_audio"]:
+        if meta["a_codec"] == "aac" and meta["a_channels"] <= 2:
             cmd += ["-c:a", "copy"]
         else:
             cmd += ["-c:a", "aac", "-b:a", "256k", "-ac", "2"]
@@ -557,119 +670,692 @@ def remux_media_to_fmp4_hls(src_file: Path, out_dir: Path) -> dict:
         "-f",
         "hls",
         "-hls_time",
-        "6",
+        "4" if event_mode else "6",
+        "-hls_list_size",
+        "0",
         "-hls_playlist_type",
-        "vod",
+        "event" if event_mode else "vod",
         "-hls_segment_type",
         "fmp4",
         "-hls_fmp4_init_filename",
         "init.mp4",
+        "-hls_flags",
+        "independent_segments+temp_file",
         "-hls_segment_filename",
         str(out_dir / "seg_%05d.m4s"),
         str(out_dir / "index.m3u8"),
     ]
+    return cmd
+
+
+def remux_media_to_fmp4_hls(src_file: Path, out_dir: Path) -> dict:
+    """Losslessly copy 4K HEVC/H264 video (`-c:v copy`) into VOD fMP4 HLS segments (`init.mp4` + `seg_*.m4s`)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta = _probe_media_source(str(src_file), timeout=30)
+    cmd = _build_fmp4_hls_ffmpeg_cmd(str(src_file), out_dir, meta, event_mode=False)
     subprocess.run(cmd, check=True, timeout=1800)
     m3u8_path = out_dir / "index.m3u8"
     if not m3u8_path.is_file() or "#EXTM3U" not in m3u8_path.read_text(encoding="utf-8", errors="ignore"):
         raise RuntimeError("HLS 清单生成失败")
     size_bytes = sum(f.stat().st_size for f in out_dir.iterdir() if f.is_file())
     return {
-        "width": width,
-        "height": height or (2160 if width >= 3200 else 1080),
-        "duration_sec": round(duration, 1),
+        "width": meta["width"],
+        "height": meta["height"],
+        "duration_sec": meta["duration_sec"],
         "storage_bytes": size_bytes,
     }
 
 
+@dataclass
+class _EpisodeFile:
+    ep_idx: int
+    file_index: int
+    rel_path: str
+    size: int
+    name: str
+    duration_sec: float = 0.0
+    height: int = 2160
+
+
+@dataclass
+class _ActiveTorrentJob:
+    item_id: str
+    handle: Any
+    raw_root: Path
+    hls_root: Path
+    metadata_ready: bool = False
+    episodes: list[_EpisodeFile] = field(default_factory=list)
+    focus_ep: int = 0
+    last_accounted_bytes: int = 0
+    remux_procs: dict[int, subprocess.Popen] = field(default_factory=dict)
+    remux_threads: dict[int, threading.Thread] = field(default_factory=dict)
+    remux_done: set[int] = field(default_factory=set)
+    remux_errors: dict[int, str] = field(default_factory=dict)
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    paused_for_quota: bool = False
+
+
+class _LoopbackRangeHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 class PreloadManager:
+    """Sequential `libtorrent` + piece-aware HTTP 206 Range + progressive `ffmpeg` EVENT-HLS engine."""
+
     def __init__(
         self,
         store: PreloadStore,
         *,
         gateway_url: str = DEFAULT_PUBLIC_GATEWAY,
         start_daemons: bool = True,
+        enable_dht: bool = True,
+        listen_interfaces: str = "0.0.0.0:51413,[::]:51413",
     ):
         self.store = store
         self.gateway_url = gateway_url
         self.start_daemons = start_daemons
+        self.enable_dht = enable_dht
+        self.listen_interfaces = listen_interfaces
+
         self.stop_event = threading.Event()
         self.wake_event = threading.Event()
         self.last_stream_ts: float = 0.0
-        self._aria2_proc: subprocess.Popen | None = None
-        self._aria2_secret = secrets.token_hex(16)
-        self.aria2 = Aria2Client("http://127.0.0.1:16800/jsonrpc", self._aria2_secret)
+        self.last_stream_item_id: str = ""
+
+        self._lock = threading.RLock()
+        self._lt_session: Any = None
+        self._jobs: dict[str, _ActiveTorrentJob] = {}
+        self._range_server: _LoopbackRangeHTTPServer | None = None
+        self._range_thread: threading.Thread | None = None
+        self._range_secret = secrets.token_hex(16)
+        self.range_port: int = 0
+
         self._thread: threading.Thread | None = None
         self._last_rotate_check: float = 0.0
-        self._throttled_for_tv: bool = False
 
     def start(self) -> None:
+        self._recover_interrupted_items()
         if not self.start_daemons:
             return
-        self._start_aria2()
+        self._start_range_server()
+        self._start_libtorrent()
         self._thread = threading.Thread(target=self._loop, daemon=True, name="preload-supervisor")
         self._thread.start()
 
     def stop(self) -> None:
         self.stop_event.set()
         self.wake_event.set()
+        for item_id in list(self._jobs.keys()):
+            self.cancel_item(item_id)
         if self._thread:
             self._thread.join(timeout=4.0)
-        if self._aria2_proc and self._aria2_proc.poll() is None:
-            self._aria2_proc.terminate()
+        if self._range_server:
             try:
-                self._aria2_proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                self._aria2_proc.kill()
-
-    def _start_aria2(self) -> None:
-        if shutil.which("aria2c") is None:
-            return
-        st = self.store.settings()
-        dl_limit = f"{max(1, int(st['max_dl_mbps'] * 125))}K"
-        ul_limit = f"{max(16, int(st['max_ul_kbps']))}K"
-        cmd = [
-            "aria2c",
-            "--enable-rpc=true",
-            "--rpc-listen-all=false",
-            "--rpc-listen-port=16800",
-            f"--rpc-secret={self._aria2_secret}",
-            "--seed-time=0",
-            "--bt-stop-timeout=300",
-            "--bt-detach-seed-only=true",
-            f"--max-overall-download-limit={dl_limit}",
-            f"--max-overall-upload-limit={ul_limit}",
-            "--enable-dht=true",
-            "--enable-peer-exchange=true",
-            "--bt-enable-lpd=false",
-            f"--bt-tracker={PUBLIC_TRACKERS}",
-            "--follow-torrent=mem",
-            "--max-concurrent-downloads=1",
-            "--file-allocation=none",
-            "--quiet=true",
-        ]
-        self._aria2_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(25):
-            try:
-                self.aria2.call("getVersion")
-                return
+                self._range_server.shutdown()
+                self._range_server.server_close()
             except Exception:
-                time.sleep(0.15)
+                pass
+            self._range_server = None
+        self._lt_session = None
 
-    def sync_aria2_limits(self) -> None:
-        if not self._aria2_proc:
+    def _recover_interrupted_items(self) -> None:
+        """Reset in-flight items after container restart so libtorrent fast-resumes them cleanly."""
+        for it in self.store.list_items():
+            if it["status"] in ("downloading", "streaming", "remuxing"):
+                if it.get("magnet"):
+                    self.store.update_item(it["id"], status="queued", speed_bps=0, peers=0)
+                else:
+                    self.store.update_item(it["id"], status="resolving", speed_bps=0, peers=0)
+
+    def _start_range_server(self) -> None:
+        if self._range_server is not None:
+            return
+        mgr = self
+
+        class RangeHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def _parse_req(self) -> tuple[_ActiveTorrentJob, _EpisodeFile] | None:
+                # Path: /raw/<secret>/<item_id>/<ep_idx>
+                parts = self.path.split("?", 1)[0].strip("/").split("/")
+                if len(parts) != 4 or parts[0] != "raw" or not hmac.compare_digest(parts[1], mgr._range_secret):
+                    self.send_error(403, "Forbidden")
+                    return None
+                item_id, ep_s = parts[2], parts[3]
+                try:
+                    ep_idx = int(ep_s)
+                except ValueError:
+                    self.send_error(404, "Bad episode")
+                    return None
+                job = mgr.get_job(item_id)
+                if not job or job.cancelled.is_set():
+                    self.send_error(404, "Job not active")
+                    return None
+                ep = next((e for e in job.episodes if e.ep_idx == ep_idx), None)
+                if not ep or ep.size <= 0:
+                    self.send_error(404, "Episode not ready")
+                    return None
+                return job, ep
+
+            def do_HEAD(self) -> None:
+                parsed = self._parse_req()
+                if not parsed:
+                    return
+                _, ep = parsed
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(ep.size))
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                parsed = self._parse_req()
+                if not parsed:
+                    return
+                job, ep = parsed
+                total = ep.size
+                start = 0
+                end = total - 1
+                status = 200
+                rng = (self.headers.get("Range") or "").strip()
+                if rng.startswith("bytes="):
+                    spec = rng[6:].split(",", 1)[0].strip()
+                    if "-" in spec:
+                        s_part, e_part = spec.split("-", 1)
+                        try:
+                            if s_part == "":
+                                suffix = int(e_part)
+                                start = max(0, total - suffix)
+                            else:
+                                start = int(s_part)
+                                if e_part != "":
+                                    end = min(total - 1, int(e_part))
+                            if 0 <= start <= end < total:
+                                status = 206
+                            else:
+                                self.send_response(416)
+                                self.send_header("Content-Range", f"bytes */{total}")
+                                self.send_header("Connection", "close")
+                                self.end_headers()
+                                return
+                        except ValueError:
+                            pass
+
+                content_len = end - start + 1
+                self.send_response(status)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Accept-Ranges", "bytes")
+                if status == 206:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                self.send_header("Content-Length", str(content_len))
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                file_path = job.raw_root / ep.rel_path
+                offset = start
+                chunk_sz = 65536
+                fd: int | None = None
+                try:
+                    while offset <= end:
+                        want = min(chunk_sz, end - offset + 1)
+                        if not mgr.wait_for_file_range(job, ep, offset, want):
+                            return
+                        if fd is None:
+                            fd = os.open(file_path, os.O_RDONLY)
+                        data = os.pread(fd, want, offset)
+                        if not data:
+                            # Wait briefly for disk flush if short read right at piece boundary
+                            time.sleep(0.05)
+                            data = os.pread(fd, want, offset)
+                            if not data:
+                                return
+                        self.wfile.write(data)
+                        offset += len(data)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                finally:
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+
+        self._range_server = _LoopbackRangeHTTPServer(("127.0.0.1", 0), RangeHandler)
+        self.range_port = int(self._range_server.server_address[1])
+        self._range_thread = threading.Thread(
+            target=self._range_server.serve_forever,
+            daemon=True,
+            name="preload-range-http",
+        )
+        self._range_thread.start()
+
+    def _start_libtorrent(self) -> None:
+        if lt is None or self._lt_session is not None:
             return
         st = self.store.settings()
-        tv_busy = (time.time() - self.last_stream_ts) < 30.0
-        dl_limit = "512K" if tv_busy else f"{max(1, int(st['max_dl_mbps'] * 125))}K"
-        ul_limit = "16K" if tv_busy else f"{max(16, int(st['max_ul_kbps']))}K"
-        self._throttled_for_tv = tv_busy
+        base_settings: dict[str, Any] = {
+            "user_agent": "CuePreloader/2.2",
+            "listen_interfaces": self.listen_interfaces,
+            "enable_dht": bool(self.enable_dht),
+            "enable_lsd": True,
+            "enable_upnp": bool(self.enable_dht),
+            "enable_natpmp": bool(self.enable_dht),
+            "connections_limit": 140,
+            "active_downloads": 2,
+            "active_seeds": 0,
+            "active_limit": 4,
+            "download_rate_limit": max(256_000, int(st["max_dl_mbps"] * 125_000)),
+            "upload_rate_limit": max(16_384, int(st["max_ul_kbps"]) * 1024),
+        }
         try:
-            self.aria2.call(
-                "changeGlobalOption",
-                [{"max-overall-download-limit": dl_limit, "max-overall-upload-limit": ul_limit}],
+            self._lt_session = lt.session(base_settings)
+        except Exception:
+            # Fallback to ephemeral listen port if 51413 is already bound on host
+            base_settings["listen_interfaces"] = "0.0.0.0:0,[::]:0"
+            self._lt_session = lt.session(base_settings)
+
+        if self.enable_dht:
+            for router_host in ("router.bittorrent.com", "dht.transmissionbt.com", "router.utorrent.com"):
+                try:
+                    self._lt_session.add_dht_router(router_host, 6881)
+                except Exception:
+                    pass
+
+    def sync_bandwidth_limits(self) -> None:
+        if self._lt_session is None:
+            return
+        st = self.store.settings()
+        now = time.time()
+        tv_recent = (now - self.last_stream_ts) < 30.0
+        # IMPORTANT: If user is actively watching an item via `边下边看` (`streaming`),
+        # give full download bandwidth so Super Read-Ahead stays way ahead of 4K bitrate!
+        # Only soften background downloads when TV is playing a DIFFERENT already-ready item.
+        active_ids = set(self._jobs.keys())
+        watching_unrelated_ready = tv_recent and bool(self.last_stream_item_id) and (
+            self.last_stream_item_id not in active_ids
+        )
+        if watching_unrelated_ready:
+            dl_bps = min(int(st["max_dl_mbps"] * 125_000), 4_000_000)  # 32 Mbps gentle background
+            ul_bps = 16_384
+        else:
+            dl_bps = max(256_000, int(st["max_dl_mbps"] * 125_000))
+            ul_bps = max(16_384, int(st["max_ul_kbps"]) * 1024)
+        try:
+            self._lt_session.apply_settings(
+                {"download_rate_limit": dl_bps, "upload_rate_limit": ul_bps}
             )
         except Exception:
             pass
+
+    def get_job(self, item_id: str) -> _ActiveTorrentJob | None:
+        with self._lock:
+            return self._jobs.get(item_id)
+
+    def cancel_item(self, item_id: str) -> None:
+        with self._lock:
+            job = self._jobs.pop(item_id, None)
+        if not job:
+            return
+        job.cancelled.set()
+        for proc in list(job.remux_procs.values()):
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        if self._lt_session is not None and job.handle is not None:
+            try:
+                self._lt_session.remove_torrent(job.handle)
+            except Exception:
+                pass
+
+    def _map_piece_span(self, ti: Any, file_index: int, offset: int, length: int) -> tuple[int, int]:
+        if length <= 0:
+            return 0, -1
+        num_pieces = ti.num_pieces()
+        p1 = int(ti.map_file(file_index, offset, 1).piece)
+        p2 = int(ti.map_file(file_index, offset + length - 1, 1).piece)
+        p1 = max(0, min(num_pieces - 1, p1))
+        p2 = max(p1, min(num_pieces - 1, p2))
+        return p1, p2
+
+    def _boost_byte_window(
+        self,
+        handle: Any,
+        ti: Any,
+        file_index: int,
+        offset: int,
+        length: int,
+        *,
+        base_deadline_ms: int = 0,
+        step_ms: int = 60,
+    ) -> tuple[int, int]:
+        p1, p2 = self._map_piece_span(ti, file_index, offset, length)
+        if p2 < p1:
+            return p1, p2
+        for idx, p in enumerate(range(p1, p2 + 1)):
+            try:
+                if not handle.have_piece(p):
+                    handle.piece_priority(p, 7)
+                    handle.set_piece_deadline(p, base_deadline_ms + idx * step_ms)
+            except Exception:
+                break
+        return p1, p2
+
+    def wait_for_file_range(
+        self, job: _ActiveTorrentJob, ep: _EpisodeFile, offset: int, length: int
+    ) -> bool:
+        """Block internal HTTP 206 reader until pieces covering `[offset..offset+length)` are verified on disk,
+        while pushing a 64 MB Super Read-Ahead (`超前加载`) deadline window ahead of the playback/remux cursor.
+        """
+        if length <= 0:
+            return True
+        handle = job.handle
+        file_path = job.raw_root / ep.rel_path
+        ti = handle.torrent_file() if handle is not None else None
+        if ti is None:
+            return file_path.is_file() and file_path.stat().st_size >= offset + length
+
+        p1, p2 = self._map_piece_span(ti, ep.file_index, offset, length)
+        piece_len = max(16384, int(ti.piece_length()))
+        ahead_pieces = max(4, READAHEAD_BYTES // piece_len)
+        p_ahead = min(int(ti.num_pieces()) - 1, p2 + ahead_pieces)
+
+        last_boost = 0.0
+        while not self.stop_event.is_set() and not job.cancelled.is_set():
+            try:
+                have_all = all(handle.have_piece(p) for p in range(p1, p2 + 1))
+            except Exception:
+                return False
+            if have_all:
+                if file_path.is_file() and file_path.stat().st_size >= offset + length:
+                    # Trigger non-blocking read-ahead boost for upcoming 64 MB before returning
+                    try:
+                        for idx, p in enumerate(range(p2 + 1, min(p_ahead + 1, p2 + 25))):
+                            if not handle.have_piece(p):
+                                handle.piece_priority(p, 7)
+                                handle.set_piece_deadline(p, 400 + idx * 90)
+                    except Exception:
+                        pass
+                    return True
+                try:
+                    handle.flush_cache()
+                except Exception:
+                    pass
+                time.sleep(0.05)
+                continue
+
+            now = time.time()
+            if now - last_boost >= 1.2:
+                last_boost = now
+                for idx, p in enumerate(range(p1, p2 + 1)):
+                    try:
+                        if not handle.have_piece(p):
+                            handle.piece_priority(p, 7)
+                            handle.set_piece_deadline(p, idx * 40)
+                    except Exception:
+                        break
+                for idx, p in enumerate(range(p2 + 1, min(p_ahead + 1, p2 + 20))):
+                    try:
+                        if not handle.have_piece(p):
+                            handle.piece_priority(p, 7)
+                            handle.set_piece_deadline(p, 350 + idx * 90)
+                    except Exception:
+                        break
+            time.sleep(0.15)
+        return False
+
+    def _apply_episode_priorities(self, job: _ActiveTorrentJob) -> None:
+        handle = job.handle
+        ti = handle.torrent_file()
+        if ti is None or not job.episodes:
+            return
+        num_files = ti.files().num_files()
+        prios = [0] * num_files
+        focus = max(0, min(len(job.episodes) - 1, job.focus_ep))
+        job.focus_ep = focus
+        for ep in job.episodes:
+            if ep.ep_idx == focus:
+                prios[ep.file_index] = 7
+            elif ep.ep_idx == focus + 1:
+                prios[ep.file_index] = 4
+            else:
+                prios[ep.file_index] = 1
+        try:
+            handle.prioritize_files(prios)
+            handle.set_flags(lt.torrent_flags.sequential_download)
+        except Exception:
+            pass
+
+        active_ep = job.episodes[focus]
+        head_len = min(active_ep.size, HEADER_WARM_BYTES)
+        if head_len > 0:
+            self._boost_byte_window(
+                handle, ti, active_ep.file_index, 0, head_len, base_deadline_ms=0, step_ms=45
+            )
+        if active_ep.size > head_len:
+            tail_len = min(active_ep.size - head_len, TAIL_WARM_BYTES)
+            tail_off = active_ep.size - tail_len
+            self._boost_byte_window(
+                handle, ti, active_ep.file_index, tail_off, tail_len, base_deadline_ms=250, step_ms=55
+            )
+
+    def focus_episode(self, item_id: str, ep_idx: int, wait_playable_sec: float = 0.0) -> bool:
+        """Prioritize `ep_idx` in a multi-episode season pack for immediate Watch-While-Downloading."""
+        job = self.get_job(item_id)
+        if job and not job.cancelled.is_set() and job.metadata_ready:
+            if any(e.ep_idx == ep_idx for e in job.episodes):
+                if job.focus_ep != ep_idx:
+                    job.focus_ep = ep_idx
+                    self.store.update_item(item_id, focus_ep=ep_idx)
+                    self._apply_episode_priorities(job)
+                self._maybe_launch_episode_remux(job, ep_idx)
+                self.wake_event.set()
+        if wait_playable_sec <= 0:
+            return inspect_hls_playlist(self.store.hls_dir / item_id / str(ep_idx))["playable"]
+
+        deadline = time.time() + wait_playable_sec
+        while time.time() < deadline and not self.stop_event.is_set():
+            info = inspect_hls_playlist(self.store.hls_dir / item_id / str(ep_idx))
+            if info["playable"]:
+                return True
+            cur_job = self.get_job(item_id)
+            if cur_job and cur_job.metadata_ready:
+                self._maybe_launch_episode_remux(cur_job, ep_idx)
+            time.sleep(0.35)
+        return inspect_hls_playlist(self.store.hls_dir / item_id / str(ep_idx))["playable"]
+
+    def _configure_metadata_if_ready(self, job: _ActiveTorrentJob, item: dict) -> bool:
+        if job.metadata_ready:
+            return True
+        st = job.handle.status()
+        if not st.has_metadata:
+            return False
+        ti = job.handle.torrent_file()
+        if ti is None:
+            return False
+        fs = ti.files()
+        candidates: list[tuple[int, str, int]] = []
+        for fi in range(fs.num_files()):
+            rel = fs.file_path(fi)
+            fsize = int(fs.file_size(fi))
+            if fsize > 0 and Path(rel).suffix.lower() in VIDEO_EXTS:
+                candidates.append((fi, rel, fsize))
+        if not candidates:
+            self.store.update_item(
+                job.item_id,
+                status="failed",
+                speed_bps=0,
+                peers=0,
+                error_msg="种子中未检测到可播放的视频文件",
+            )
+            self.cancel_item(job.item_id)
+            return False
+
+        max_sz = max(c[2] for c in candidates)
+        if max_sz > 200 * 1024 * 1024:
+            candidates = [c for c in candidates if c[2] >= 30 * 1024 * 1024]
+        candidates.sort(key=lambda c: _natural_sort_key(Path(c[1])))
+
+        episodes: list[_EpisodeFile] = []
+        ep_json_list: list[dict] = []
+        total_video_bytes = 0
+        for idx, (fi, rel, fsize) in enumerate(candidates):
+            ep_name = f"第 {idx + 1} 集" if len(candidates) > 1 else "4K 正片"
+            episodes.append(
+                _EpisodeFile(
+                    ep_idx=idx,
+                    file_index=fi,
+                    rel_path=rel,
+                    size=fsize,
+                    name=ep_name,
+                    height=int(item.get("resolution") or 2160),
+                )
+            )
+            ep_json_list.append(
+                {
+                    "index": idx,
+                    "name": ep_name,
+                    "duration_sec": 0.0,
+                    "height": int(item.get("resolution") or 2160),
+                    "size_bytes": fsize,
+                }
+            )
+            total_video_bytes += fsize
+
+        job.episodes = episodes
+        job.focus_ep = min(int(item.get("focus_ep") or 0), len(episodes) - 1)
+        job.metadata_ready = True
+        self._apply_episode_priorities(job)
+        self.store.update_item(
+            job.item_id,
+            is_tv=bool(item.get("is_tv") or len(episodes) > 1),
+            episode_count=len(episodes),
+            episodes=ep_json_list,
+            total_bytes=total_video_bytes,
+        )
+        return True
+
+    def _has_header_and_tail(self, job: _ActiveTorrentJob, ep: _EpisodeFile) -> bool:
+        ti = job.handle.torrent_file()
+        if ti is None:
+            return False
+        head_len = min(ep.size, HEADER_WARM_BYTES)
+        if head_len > 0:
+            p1, p2 = self._map_piece_span(ti, ep.file_index, 0, head_len)
+            if not all(job.handle.have_piece(p) for p in range(p1, p2 + 1)):
+                return False
+        if ep.size > head_len:
+            tail_len = min(ep.size - head_len, TAIL_WARM_BYTES)
+            tp1, tp2 = self._map_piece_span(ti, ep.file_index, ep.size - tail_len, tail_len)
+            if not all(job.handle.have_piece(p) for p in range(tp1, tp2 + 1)):
+                return False
+        return True
+
+    def _maybe_launch_episode_remux(self, job: _ActiveTorrentJob, ep_idx: int) -> None:
+        if job.cancelled.is_set() or job.paused_for_quota:
+            return
+        if ep_idx in job.remux_done or ep_idx in job.remux_threads:
+            return
+        ep = next((e for e in job.episodes if e.ep_idx == ep_idx), None)
+        if not ep:
+            return
+        ep_dir = job.hls_root / str(ep_idx)
+        existing_hls = inspect_hls_playlist(ep_dir)
+        if existing_hls["ended"] and existing_hls["playable"]:
+            job.remux_done.add(ep_idx)
+            return
+        if not self._has_header_and_tail(job, ep):
+            return
+
+        if self._range_server is None:
+            self._start_range_server()
+
+        def _worker() -> None:
+            stream_url = (
+                f"http://127.0.0.1:{self.range_port}/raw/{self._range_secret}/{job.item_id}/{ep_idx}"
+            )
+            try:
+                shutil.rmtree(ep_dir, ignore_errors=True)
+                ep_dir.mkdir(parents=True, exist_ok=True)
+                meta = _probe_media_source(stream_url, timeout=45)
+                ep.duration_sec = meta["duration_sec"]
+                ep.height = meta["height"]
+                cmd = _build_fmp4_hls_ffmpeg_cmd(stream_url, ep_dir, meta, event_mode=True)
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                job.remux_procs[ep_idx] = proc
+                _, stderr_txt = proc.communicate()
+                if job.cancelled.is_set() or job.paused_for_quota:
+                    return
+                hls_info = inspect_hls_playlist(ep_dir)
+                if proc.returncode == 0 and hls_info["ended"] and hls_info["playable"]:
+                    job.remux_done.add(ep_idx)
+                    job.remux_errors.pop(ep_idx, None)
+                else:
+                    job.remux_errors[ep_idx] = (stderr_txt or f"ffmpeg exit {proc.returncode}").strip()[:180]
+            except Exception as exc:
+                if not job.cancelled.is_set() and not job.paused_for_quota:
+                    job.remux_errors[ep_idx] = str(exc)[:180]
+            finally:
+                job.remux_procs.pop(ep_idx, None)
+                job.remux_threads.pop(ep_idx, None)
+                self.wake_event.set()
+
+        t = threading.Thread(
+            target=_worker,
+            daemon=True,
+            name=f"remux-{job.item_id}-ep{ep_idx}",
+        )
+        job.remux_threads[ep_idx] = t
+        t.start()
+
+    def _start_torrent_job(self, item: dict) -> None:
+        if self._lt_session is None:
+            self._start_libtorrent()
+        if self._lt_session is None:
+            self.store.update_item(item["id"], status="failed", error_msg="libtorrent 引擎不可用")
+            return
+
+        raw_root = self.store.raw_dir / item["id"]
+        hls_root = self.store.hls_dir / item["id"]
+        raw_root.mkdir(parents=True, exist_ok=True)
+        hls_root.mkdir(parents=True, exist_ok=True)
+
+        atp = lt.parse_magnet_uri(item["magnet"])
+        atp.save_path = str(raw_root)
+        atp.storage_mode = lt.storage_mode_t.storage_mode_sparse
+        # Disable libtorrent auto-manage queue overrides so our sequential priorities stay authoritative
+        atp.flags &= ~lt.torrent_flags.auto_managed
+        existing_trackers = set(atp.trackers or [])
+        for tr in PUBLIC_TRACKER_LIST:
+            if tr not in existing_trackers:
+                atp.trackers.append(tr)
+
+        handle = self._lt_session.add_torrent(atp)
+        handle.resume()
+        job = _ActiveTorrentJob(
+            item_id=item["id"],
+            handle=handle,
+            raw_root=raw_root,
+            hls_root=hls_root,
+            focus_ep=int(item.get("focus_ep") or 0),
+            last_accounted_bytes=int(item.get("downloaded_bytes") or 0),
+        )
+        with self._lock:
+            self._jobs[item["id"]] = job
+        self.store.update_item(item["id"], status="downloading", error_msg="")
 
     def resolve_missing_magnets(self) -> None:
         gw = GatewaySource({"url": self.gateway_url, "token": ""})
@@ -685,7 +1371,7 @@ class PreloadManager:
                     self.store.update_item(
                         it["id"],
                         status="failed",
-                        error_msg="暂未检索到可直接流化的 4K/高清版本（已自动过滤超大容量蓝光原盘 ISO）",
+                        error_msg="暂未检索到可直接流化的 4K/高清版本（已自动过滤蓝光原盘 ISO）",
                     )
                     continue
                 mag = chosen.get("magnet") or gw.resolve(chosen)
@@ -703,59 +1389,12 @@ class PreloadManager:
             except Exception as exc:
                 self.store.update_item(it["id"], status="failed", error_msg=str(exc)[:200])
 
-    def _remux_completed_download(self, item: dict) -> None:
-        item_raw = self.store.raw_dir / item["id"]
-        files = [
-            p
-            for p in item_raw.rglob("*")
-            if p.is_file() and p.suffix.lower() in VIDEO_EXTS and not p.name.endswith(".aria2")
-        ]
-        if not files:
-            self.store.update_item(item["id"], status="failed", error_msg="种子下载完成但未找到可播放视频文件")
-            return
-        max_sz = max(p.stat().st_size for p in files)
-        if max_sz > 200 * 1024 * 1024:
-            files = [p for p in files if p.stat().st_size >= 30 * 1024 * 1024]
-        files.sort(key=_natural_sort_key)
-
-        item_hls = self.store.hls_dir / item["id"]
-        shutil.rmtree(item_hls, ignore_errors=True)
-        episodes = []
-        total_hls_bytes = 0
-        best_height = 0
-        for idx, vf in enumerate(files):
-            ep_meta = remux_media_to_fmp4_hls(vf, item_hls / str(idx))
-            total_hls_bytes += ep_meta["storage_bytes"]
-            best_height = max(best_height, ep_meta["height"])
-            episodes.append(
-                {
-                    "index": idx,
-                    "name": f"第 {idx + 1} 集" if len(files) > 1 else "4K 正片",
-                    "duration_sec": ep_meta["duration_sec"],
-                    "height": ep_meta["height"],
-                }
-            )
-        shutil.rmtree(item_raw, ignore_errors=True)
-        self.store.update_item(
-            item["id"],
-            status="ready",
-            is_tv=bool(item["is_tv"] or len(episodes) > 1),
-            resolution=best_height or item["resolution"] or 2160,
-            episode_count=len(episodes),
-            episodes=episodes,
-            storage_bytes=total_hls_bytes,
-            speed_bps=0,
-            ready_at=time.time(),
-            error_msg="",
-        )
-
     def _ensure_storage_headroom(self, needed_bytes: int) -> None:
         usage = self.store.traffic_usage()
         cap = usage["max_storage_bytes"]
         cur = usage["storage_bytes"]
         if cur + max(needed_bytes, 4 * 1024**3) <= cap:
             return
-        # Evict oldest non-favorite ready items first to make room
         candidates = [
             it for it in self.store.list_items() if it["status"] == "ready" and not it["favorite"]
         ]
@@ -776,11 +1415,11 @@ class PreloadManager:
         active_auto = [
             it
             for it in self.store.list_items()
-            if not it["favorite"] and it["status"] in ("resolving", "queued", "downloading", "remuxing", "ready")
+            if not it["favorite"]
+            and it["status"] in ("resolving", "queued", "downloading", "streaming", "remuxing", "ready")
         ]
         slots = max(0, batch_target - len(active_auto))
         added: list[dict] = []
-        # Alternate between movies and TV series so both categories stay fresh
         pool = sorted(CURATED_4K_POOL, key=lambda x: (normalize(x["title"]) in rotated, x["is_tv"]))
         for cand in pool:
             if len(added) >= slots:
@@ -802,9 +1441,149 @@ class PreloadManager:
             self.wake_event.set()
         return added
 
+    def _poll_active_jobs(self) -> None:
+        with self._lock:
+            jobs = list(self._jobs.values())
+
+        for job in jobs:
+            if job.cancelled.is_set():
+                continue
+            item = self.store.get_item(job.item_id)
+            if not item:
+                self.cancel_item(job.item_id)
+                continue
+
+            st = job.handle.status()
+            if st.errc and st.errc.value() != 0:
+                self.store.update_item(
+                    job.item_id,
+                    status="failed",
+                    speed_bps=0,
+                    peers=0,
+                    error_msg=f"种子下载错误: {st.errc.message()[:160]}",
+                )
+                self.cancel_item(job.item_id)
+                continue
+
+            done_bytes = int(st.total_wanted_done or st.total_done or 0)
+            total_bytes = max(int(st.total_wanted or 0), int(item.get("total_bytes") or 0), done_bytes)
+            if done_bytes > job.last_accounted_bytes:
+                self.store.record_traffic(done_bytes - job.last_accounted_bytes)
+                job.last_accounted_bytes = done_bytes
+
+            if not self._configure_metadata_if_ready(job, item):
+                if not job.paused_for_quota:
+                    self.store.update_item(
+                        job.item_id,
+                        downloaded_bytes=max(done_bytes, int(item.get("downloaded_bytes") or 0)),
+                        total_bytes=total_bytes,
+                        speed_bps=int(st.download_rate or 0),
+                        peers=int(st.num_peers or 0),
+                    )
+                continue
+
+            # Launch progressive EVENT-HLS remux for focused episode first, then subsequent episodes
+            ordered_eps = [job.focus_ep] + [
+                e.ep_idx for e in job.episodes if e.ep_idx != job.focus_ep
+            ]
+            for ep_idx in ordered_eps:
+                if ep_idx in job.remux_done:
+                    continue
+                # Keep at most 1 live ffmpeg process per torrent to avoid competing seeks
+                if not job.remux_threads:
+                    if job.focus_ep != ep_idx and job.focus_ep in job.remux_done:
+                        job.focus_ep = ep_idx
+                        self._apply_episode_priorities(job)
+                    self._maybe_launch_episode_remux(job, ep_idx)
+                break
+
+            # Aggregate HLS segment readiness across episodes
+            total_hls_bytes = 0
+            focus_buffered = 0.0
+            any_playable = False
+            best_height = int(item.get("resolution") or 2160)
+            ep_json_list = []
+            for ep in job.episodes:
+                h_info = inspect_hls_playlist(job.hls_root / str(ep.ep_idx))
+                total_hls_bytes += h_info["storage_bytes"]
+                if h_info["playable"]:
+                    any_playable = True
+                if ep.ep_idx == job.focus_ep or (focus_buffered <= 0 and h_info["buffered_secs"] > 0):
+                    focus_buffered = max(focus_buffered, h_info["buffered_secs"])
+                best_height = max(best_height, ep.height)
+                ep_json_list.append(
+                    {
+                        "index": ep.ep_idx,
+                        "name": ep.name,
+                        "duration_sec": ep.duration_sec or round(h_info["buffered_secs"], 1),
+                        "height": ep.height,
+                        "playable": h_info["playable"],
+                        "buffered_secs": h_info["buffered_secs"],
+                    }
+                )
+
+            all_remuxed = len(job.episodes) > 0 and all(
+                e.ep_idx in job.remux_done for e in job.episodes
+            )
+            if all_remuxed:
+                # 100% downloaded & remuxed: stop torrent immediately (zero seeding!) and reclaim raw dir
+                if self._lt_session is not None:
+                    try:
+                        self._lt_session.remove_torrent(job.handle)
+                    except Exception:
+                        pass
+                with self._lock:
+                    self._jobs.pop(job.item_id, None)
+                shutil.rmtree(job.raw_root, ignore_errors=True)
+                self.store.update_item(
+                    job.item_id,
+                    status="ready",
+                    downloaded_bytes=max(total_bytes, done_bytes),
+                    total_bytes=max(total_bytes, done_bytes),
+                    speed_bps=0,
+                    peers=0,
+                    resolution=best_height,
+                    episode_count=len(ep_json_list),
+                    episodes=ep_json_list,
+                    storage_bytes=total_hls_bytes,
+                    buffered_secs=focus_buffered,
+                    ready_at=time.time(),
+                    error_msg="",
+                )
+                continue
+
+            if job.remux_errors and not job.remux_threads and st.is_seeding:
+                first_err = next(iter(job.remux_errors.values()))
+                self.store.update_item(
+                    job.item_id,
+                    status="failed",
+                    speed_bps=0,
+                    peers=0,
+                    error_msg=f"4K 流式封装失败: {first_err}",
+                )
+                self.cancel_item(job.item_id)
+                continue
+
+            if job.paused_for_quota:
+                continue
+
+            next_status = "streaming" if any_playable else ("remuxing" if st.is_seeding else "downloading")
+            self.store.update_item(
+                job.item_id,
+                status=next_status,
+                downloaded_bytes=max(done_bytes, int(item.get("downloaded_bytes") or 0)),
+                total_bytes=total_bytes,
+                speed_bps=0 if st.is_seeding else int(st.download_rate or 0),
+                peers=0 if st.is_seeding else int(st.num_peers or 0),
+                resolution=best_height,
+                episodes=ep_json_list,
+                storage_bytes=total_hls_bytes,
+                buffered_secs=focus_buffered,
+            )
+
     def tick(self) -> None:
         self.resolve_missing_magnets()
-        self.sync_aria2_limits()
+        self.sync_bandwidth_limits()
 
         now = time.time()
         if now - self._last_rotate_check >= 1800:
@@ -813,87 +1592,55 @@ class PreloadManager:
             if self.store.settings()["auto_preload"]:
                 self.auto_fill_curated_batch(batch_target=3)
 
-        if not self._aria2_proc:
-            return
+        self._poll_active_jobs()
 
-        # Poll existing aria2 tasks
-        for it in self.store.list_items():
-            gid = it.get("aria2_gid") or ""
-            if not gid or it["status"] not in ("downloading", "paused_quota"):
-                continue
-            try:
-                st = self.aria2.call(
-                    "tellStatus",
-                    [gid, ["gid", "status", "totalLength", "completedLength", "downloadSpeed", "followedBy", "errorMessage"]],
-                )
-            except Exception:
-                continue
-            followed = st.get("followedBy") or []
-            if followed:
-                new_gid = followed[-1]
-                self.store.update_item(it["id"], aria2_gid=new_gid)
-                continue
-            completed = int(st.get("completedLength") or 0)
-            total = int(st.get("totalLength") or it.get("total_bytes") or 0)
-            speed = int(st.get("downloadSpeed") or 0)
-            prev_dl = int(it.get("downloaded_bytes") or 0)
-            if completed > prev_dl:
-                self.store.record_traffic(completed - prev_dl)
-            a_status = st.get("status")
-            if a_status == "complete":
-                self.store.update_item(
-                    it["id"],
-                    downloaded_bytes=max(completed, prev_dl),
-                    total_bytes=max(total, completed),
-                    speed_bps=0,
-                    status="remuxing",
-                )
-                try:
-                    self.aria2.call("removeDownloadResult", [gid])
-                except Exception:
-                    pass
-                try:
-                    self._remux_completed_download(self.store.get_item(it["id"]) or it)
-                except Exception as exc:
-                    self.store.update_item(it["id"], status="failed", error_msg=f"4K 转封装失败: {str(exc)[:160]}")
-            elif a_status == "error":
-                self.store.update_item(
-                    it["id"],
-                    status="failed",
-                    speed_bps=0,
-                    error_msg=str(st.get("errorMessage") or "种子连接或下载异常")[:180],
-                )
-            else:
-                self.store.update_item(
-                    it["id"],
-                    downloaded_bytes=max(completed, prev_dl),
-                    total_bytes=max(total, prev_dl),
-                    speed_bps=speed if a_status == "active" else 0,
-                )
-
-        # Enforce daily & weekly broadband quota on active downloads
+        # Enforce 100 GB/day & 500 GB/week broadband quota on active jobs
         usage = self.store.traffic_usage()
         items = self.store.list_items()
         if usage["quota_reached"]:
             for it in items:
-                if it["status"] == "downloading" and not it["force_quota"] and it.get("aria2_gid"):
+                if it["status"] in ("downloading", "streaming") and not it["force_quota"]:
+                    job = self.get_job(it["id"])
+                    if job and not job.paused_for_quota:
+                        job.paused_for_quota = True
+                        try:
+                            job.handle.pause()
+                        except Exception:
+                            pass
+                        for proc in list(job.remux_procs.values()):
+                            if proc.poll() is None:
+                                proc.terminate()
+                    self.store.update_item(
+                        it["id"],
+                        status="paused_quota",
+                        speed_bps=0,
+                        peers=0,
+                        error_msg=usage["quota_reason"],
+                    )
+
+        # Resume any paused_quota job that now has quota or `force_quota=True`
+        for it in items:
+            if it["status"] == "paused_quota" and (it["force_quota"] or not usage["quota_reached"]):
+                job = self.get_job(it["id"])
+                if job:
+                    job.paused_for_quota = False
                     try:
-                        self.aria2.call("pause", [it["aria2_gid"]])
+                        job.handle.resume()
                     except Exception:
                         pass
-                    self.store.update_item(
-                        it["id"], status="paused_quota", speed_bps=0, error_msg=usage["quota_reason"]
-                    )
-            return
+                    resumed_state = "streaming" if it.get("playable") else "downloading"
+                    self.store.update_item(it["id"], status=resumed_state, error_msg="")
+                    return
 
-        # Resume paused_quota or start next queued download (1 concurrent task to protect broadband)
-        active_dl = [it for it in items if it["status"] == "downloading"]
-        if active_dl:
+        active_running = [
+            it for it in self.store.list_items() if it["status"] in ("downloading", "streaming", "remuxing")
+        ]
+        if active_running:
             return
 
         waiting = [
             it
-            for it in items
+            for it in self.store.list_items()
             if it["status"] in ("paused_quota", "queued")
             and it.get("magnet")
             and (it["force_quota"] or not usage["quota_reached"])
@@ -904,22 +1651,8 @@ class PreloadManager:
 
         nxt = waiting[0]
         self._ensure_storage_headroom(int(nxt.get("total_bytes") or 0))
-        if nxt.get("aria2_gid") and nxt["status"] == "paused_quota":
-            try:
-                self.aria2.call("unpause", [nxt["aria2_gid"]])
-                self.store.update_item(nxt["id"], status="downloading", error_msg="")
-                return
-            except Exception:
-                pass
-
-        out_dir = self.store.raw_dir / nxt["id"]
-        out_dir.mkdir(parents=True, exist_ok=True)
         try:
-            gid = self.aria2.call(
-                "addUri",
-                [[nxt["magnet"]], {"dir": str(out_dir), "seed-time": "0"}],
-            )
-            self.store.update_item(nxt["id"], aria2_gid=str(gid), status="downloading", error_msg="")
+            self._start_torrent_job(nxt)
         except Exception as exc:
             self.store.update_item(nxt["id"], status="failed", error_msg=f"启动下载失败: {str(exc)[:150]}")
 
@@ -929,7 +1662,8 @@ class PreloadManager:
                 self.tick()
             except Exception:
                 pass
-            self.wake_event.wait(timeout=5.0)
+            wait_sec = 1.5 if self._jobs else 4.5
+            self.wake_event.wait(timeout=wait_sec)
             self.wake_event.clear()
 
 
@@ -950,10 +1684,10 @@ class FavoriteBody(BaseModel):
 
 class SettingsBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    daily_limit_gb: float | None = Field(default=None, ge=1.0, le=1000.0)
-    weekly_limit_gb: float | None = Field(default=None, ge=2.0, le=5000.0)
-    max_storage_gb: float | None = Field(default=None, ge=10.0, le=4000.0)
-    max_dl_mbps: float | None = Field(default=None, ge=2.0, le=1000.0)
+    daily_limit_gb: float | None = Field(default=None, ge=1.0, le=2000.0)
+    weekly_limit_gb: float | None = Field(default=None, ge=2.0, le=10000.0)
+    max_storage_gb: float | None = Field(default=None, ge=10.0, le=8000.0)
+    max_dl_mbps: float | None = Field(default=None, ge=2.0, le=2000.0)
     max_ul_kbps: int | None = Field(default=None, ge=16, le=50000)
     stale_days: int | None = Field(default=None, ge=1, le=180)
     auto_preload: bool | None = None
@@ -961,7 +1695,8 @@ class SettingsBody(BaseModel):
 
 class ItemActionBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    action: Literal["force", "favorite", "unfavorite"]
+    action: Literal["force", "favorite", "unfavorite", "focus_episode"]
+    episode_index: int = 0
 
 
 def create_preloader_app(
@@ -997,12 +1732,20 @@ def create_preloader_app(
         if not tok:
             return
         cand = (request.headers.get("x-preload-token") or "").strip()
+        if not cand:
+            auth = (request.headers.get("authorization") or "").strip()
+            if auth[:7].lower() == "bearer ":
+                cand = auth[7:].strip()
         if not cand or not hmac.compare_digest(cand.encode("utf-8"), tok.encode("utf-8")):
             raise HTTPException(status_code=401, detail="未授权的预载服务请求")
 
     @app.get("/healthz")
     def healthz():
-        return {"ok": True, "service": "cue-preloader"}
+        return {
+            "ok": True,
+            "service": "cue-preloader",
+            "engine": "libtorrent" if lt is not None else "unavailable",
+        }
 
     @app.get("/api/preload/state")
     def get_state(request: Request):
@@ -1019,7 +1762,7 @@ def create_preloader_app(
     def update_settings(body: SettingsBody, request: Request):
         _require_token(request)
         saved = store.save_settings(body.model_dump(exclude_none=True))
-        mgr.sync_aria2_limits()
+        mgr.sync_bandwidth_limits()
         mgr.wake_event.set()
         return {"settings": saved, "usage": store.traffic_usage()}
 
@@ -1052,17 +1795,23 @@ def create_preloader_app(
         if not it:
             raise HTTPException(status_code=404, detail="预载条目不存在")
         if body.action == "force":
-            updated = store.update_item(
-                item_id,
-                force_quota=True,
-                status="queued" if it["status"] == "paused_quota" and not it.get("aria2_gid") else it["status"],
-            )
-            if it["status"] == "paused_quota" and it.get("aria2_gid") and mgr._aria2_proc:
-                try:
-                    mgr.aria2.call("unpause", [it["aria2_gid"]])
-                    updated = store.update_item(item_id, status="downloading", error_msg="")
-                except Exception:
-                    updated = store.update_item(item_id, status="queued", aria2_gid="")
+            next_st = it["status"]
+            job = mgr.get_job(item_id)
+            if it["status"] == "paused_quota":
+                if job:
+                    job.paused_for_quota = False
+                    try:
+                        job.handle.resume()
+                    except Exception:
+                        pass
+                    next_st = "streaming" if it.get("playable") else "downloading"
+                else:
+                    next_st = "queued"
+            updated = store.update_item(item_id, force_quota=True, status=next_st, error_msg="")
+        elif body.action == "focus_episode":
+            ep_i = max(0, int(body.episode_index))
+            mgr.focus_episode(item_id, ep_i, wait_playable_sec=0.0)
+            updated = store.get_item(item_id)
         elif body.action == "favorite":
             updated = store.update_item(item_id, favorite=True)
         else:
@@ -1073,12 +1822,7 @@ def create_preloader_app(
     @app.delete("/api/preload/items/{item_id}")
     def delete_item(item_id: str, request: Request):
         _require_token(request)
-        it = store.get_item(item_id)
-        if it and it.get("aria2_gid") and mgr._aria2_proc:
-            try:
-                mgr.aria2.call("forceRemove", [it["aria2_gid"]])
-            except Exception:
-                pass
+        mgr.cancel_item(item_id)
         store.remove_item_files_and_row(item_id, mark_rotated=False)
         mgr.wake_event.set()
         return {"ok": True}
@@ -1093,24 +1837,28 @@ def create_preloader_app(
 
     @app.get("/api/preload/vod")
     def apple_cms_vod(request: Request, ac: str = "videolist", wd: str = "", ids: str = ""):
-        """Apple CMS compatible JSON feed of ready 4K items for zero-APK-change Minimal TV injection."""
+        """Apple CMS compatible JSON feed of playable (`streaming` + `ready`) 4K items for Minimal TV & Web."""
         _require_token(request)
-        ready_items = [it for it in store.list_items() if it["status"] == "ready" and it["episode_count"] > 0]
+        playable_items = [
+            it
+            for it in store.list_items()
+            if it["status"] in ("streaming", "ready") and it["episode_count"] > 0
+        ]
 
         if ids.strip():
             wanted = {x.strip() for x in ids.split(",") if x.strip()}
-            matched = [it for it in ready_items if it["id"] in wanted]
+            matched = [it for it in playable_items if it["id"] in wanted]
             for it in matched:
                 store.mark_watched(it["id"])
         elif wd.strip():
             q_norm = normalize(wd.strip())
             matched = [
                 it
-                for it in ready_items
+                for it in playable_items
                 if q_norm in it["title_norm"] or it["title_norm"] in q_norm
             ]
         else:
-            matched = ready_items
+            matched = playable_items
 
         vod_list = []
         for it in matched:
@@ -1119,7 +1867,14 @@ def create_preloader_app(
                 f"{ep.get('name') or f'第{i+1}集'}$__CUE_HLS__/{it['id']}/{ep.get('index', i)}/index.m3u8"
                 for i, ep in enumerate(eps)
             ]
-            res_tag = "4K 原盘预载" if int(it.get("resolution") or 0) >= 2160 else "高清预载"
+            is_4k = int(it.get("resolution") or 0) >= 2160
+            if it["status"] == "streaming":
+                buf_min = max(1, int(round(float(it.get("buffered_secs") or 0) / 60.0)))
+                res_prefix = "4K 边下边看" if is_4k else "高清边下边看"
+                remarks = f"{res_prefix} · 已缓冲{buf_min}分钟 ({it['progress']}%)"
+            else:
+                res_prefix = "4K 原盘预载" if is_4k else "高清预载"
+                remarks = f"{res_prefix} · 局域网秒播"
             vod_list.append(
                 {
                     "vod_id": it["id"],
@@ -1127,7 +1882,7 @@ def create_preloader_app(
                     "type_name": "4K剧集" if it["is_tv"] else "4K电影",
                     "vod_pic": it.get("cover") or "",
                     "vod_year": str(it["year"] or ""),
-                    "vod_remarks": f"{res_tag} · 局域网秒播",
+                    "vod_remarks": remarks,
                     "vod_content": it.get("release_name") or it["title"],
                     "vod_play_from": "Cue4K",
                     "vod_play_url": "#".join(play_pairs),
@@ -1152,22 +1907,40 @@ def create_preloader_app(
             raise HTTPException(status_code=404, detail="Not found")
         target = (store.hls_dir / item_id / str(ep_idx) / filename).resolve()
         root = store.hls_dir.resolve()
-        if not str(target).startswith(str(root) + os.sep) or not target.is_file():
+        if not str(target).startswith(str(root) + os.sep):
+            raise HTTPException(status_code=404, detail="Not found")
+        if not target.is_file() and filename == "index.m3u8":
+            # Multi-episode season pack: prioritize & wait briefly if user selected an unbuffered episode
+            mgr.focus_episode(item_id, ep_idx, wait_playable_sec=20.0)
+        if not target.is_file():
             raise HTTPException(status_code=404, detail="Not found")
         return target
+
+    def _serve_hls_path(item_id: str, path: Path, filename: str, cors: bool = False) -> Response:
+        mgr.last_stream_ts = time.time()
+        mgr.last_stream_item_id = item_id
+        headers: dict[str, str] = {}
+        if cors:
+            headers["Access-Control-Allow-Origin"] = "*"
+        if filename.endswith(".m3u8"):
+            raw_text = path.read_text(encoding="utf-8", errors="ignore")
+            patched = prepare_hls_playlist_text(raw_text)
+            headers["Cache-Control"] = "no-store"
+            return Response(
+                content=patched,
+                media_type="application/vnd.apple.mpegurl; charset=utf-8",
+                headers=headers,
+            )
+        headers["Cache-Control"] = "private, max-age=3600"
+        mtype = "video/mp4" if filename.endswith((".mp4", ".m4s")) else "video/mp2t"
+        return FileResponse(path, media_type=mtype, headers=headers)
 
     @app.get("/api/preload/hls/{item_id}/{ep_idx}/{filename}")
     def internal_hls_file(item_id: str, ep_idx: int, filename: str, request: Request):
         _require_token(request)
         path = _safe_hls_file(item_id, ep_idx, filename)
-        mgr.last_stream_ts = time.time()
         store.mark_watched(item_id)
-        mtype = (
-            "application/vnd.apple.mpegurl"
-            if filename.endswith(".m3u8")
-            else ("video/mp4" if filename.endswith((".mp4", ".m4s")) else "video/mp2t")
-        )
-        return FileResponse(path, media_type=mtype)
+        return _serve_hls_path(item_id, path, filename, cors=False)
 
     @app.get("/hls/{sig}/{exp}/{item_id}/{ep_idx}/{filename}")
     def lan_direct_hls_file(sig: str, exp: int, item_id: str, ep_idx: int, filename: str):
@@ -1175,20 +1948,7 @@ def create_preloader_app(
         if not verify_hls_access(m_secret, sig, item_id, ep_idx, exp):
             raise HTTPException(status_code=403, detail="播放签名已过期")
         path = _safe_hls_file(item_id, ep_idx, filename)
-        mgr.last_stream_ts = time.time()
-        mtype = (
-            "application/vnd.apple.mpegurl"
-            if filename.endswith(".m3u8")
-            else ("video/mp4" if filename.endswith((".mp4", ".m4s")) else "video/mp2t")
-        )
-        return FileResponse(
-            path,
-            media_type=mtype,
-            headers={
-                "Access-Control-Allow-Origin": "*",
-                "Cache-Control": "private, max-age=3600",
-            },
-        )
+        return _serve_hls_path(item_id, path, filename, cors=True)
 
     return app
 

@@ -78,13 +78,24 @@ def test_libretv_sso_cookie_and_shared_password_and_shortcut_key(tmp_path, monke
         == 401
     )
 
-    # 4) Internal bridge token grants authenticated access for LibreTV backend proxy
+    # 4) Internal bridge token grants authenticated access for LibreTV backend proxy (/api/search and /api/cue/search)
     r_int = client.get(
-        "/api/search?q=沙丘2",
+        "/api/cue/search?q=沙丘2",
         headers={**ext_headers, "X-Cue-Internal-Token": "internal-bridge-tok"},
     )
     assert r_int.status_code == 200
     assert len(r_int.json()["items"]) == 1
+
+    # 4b) Logging in via Cue /api/auth/login mints BOTH cue_remote_session AND ltv_session for unified single-origin SSO!
+    r_login = client.post(
+        "/api/auth/login",
+        json={"password": "vince-secret"},
+        headers=ext_headers,
+    )
+    assert r_login.status_code == 200
+    set_cookies = r_login.headers.get_list("set-cookie")
+    assert any("cue_remote_session=" in sc for sc in set_cookies)
+    assert any("ltv_session=" in sc for sc in set_cookies)
 
     # 5) External iPhone Shortcut works with derived shortcut_key AND with shared password
     sk = st["shortcut_key"]
